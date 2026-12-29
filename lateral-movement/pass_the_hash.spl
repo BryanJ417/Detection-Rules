@@ -1,21 +1,24 @@
-/*
+```
 Detection Rule: Pass-the-Hash (PtH) Attack Detection
 Author: Bryan Jorge
 MITRE ATT&CK: T1550.002 - Use Alternate Authentication Material: Pass the Hash
-Severity: Critical
-Description: Detects NTLM authentication patterns consistent with Pass-the-Hash attacks
-*/
+Severity: High
+Description: Detects NTLM network logons without a session key from one source to several systems, a pattern consistent with Pass-the-Hash. Severity scales from Medium to Critical with the number of targets
+```
 
-index=windows sourcetype="WinEventLog:Security" EventCode=4624 Logon_Type=3 Authentication_Package="NTLM" Logon_Process="NtLmSsp"
-| eval suspicious=0
-| eval suspicious=if(Account_Name="SYSTEM" OR Account_Name="ANONYMOUS LOGON" OR Account_Name LIKE "%$", suspicious, suspicious+1)
-| eval suspicious=if(Key_Length=0, suspicious+2, suspicious)
-| eval suspicious=if(Workstation_Name!="" AND Workstation_Name!=Computer AND Workstation_Name!="-", suspicious+1, suspicious)
-| where suspicious >= 2
+index=windows source="WinEventLog:Security" EventCode=4624 Logon_Type=3 Authentication_Package="NTLM" Logon_Process="NtLmSsp*" Key_Length=0
+| eval Account_Name=mvindex(Account_Name,-1) ```4624 lists two Account_Name values: the subject, then the account that logged on```
+| eval src_ip=coalesce(src_ip, Source_Network_Address)
+| where NOT (Account_Name="SYSTEM" OR Account_Name="ANONYMOUS LOGON" OR Account_Name LIKE "%$")
+| fillnull value="-" Workstation_Name
 | stats count dc(Computer) as unique_targets values(Computer) as target_systems earliest(_time) as first_seen latest(_time) as last_seen by Account_Name src_ip Workstation_Name
 | where unique_targets > 1 OR count > 5
 | eval timespan=tostring(last_seen-first_seen, "duration")
-| eval severity="Critical"
+| eval severity=case(
+    unique_targets >= 5, "Critical",
+    unique_targets >= 3, "High",
+    1=1, "Medium"
+)
 | eval mitre_attack="T1550.002 - Pass the Hash"
 | eval risk_score=case(
     unique_targets >= 10, 100,
@@ -26,22 +29,23 @@ index=windows sourcetype="WinEventLog:Security" EventCode=4624 Logon_Type=3 Auth
 | table first_seen last_seen Account_Name src_ip Workstation_Name count unique_targets target_systems timespan risk_score severity mitre_attack
 | sort - risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - unique_targets > 1: Lateral movement threshold (1-3 targets)
 - count > 5: Authentication attempt threshold per account
-- suspicious >= 2: Scoring threshold for individual suspicious indicators
+- Key_Length=0: Some tools negotiate a session key and will not match. Removing it turns this into a hunt over all NTLM network logons.
 - Whitelist legitimate service accounts: | where NOT Account_Name IN ("svc_backup", "svc_monitoring")
 
 DETECTION LOGIC:
-Scores authentication events based on:
-1. Non-system account usage (+1)
-2. Key_Length=0 indicating NTLM hash usage without Kerberos (+2)
-3. Workstation name mismatch indicating remote authentication (+1)
-Then filters for lateral movement (multiple targets) or volume (repeated attempts)
+1. Keep NTLM network logons by user accounts (no machine, SYSTEM or anonymous logons)
+2. Keep only Key_Length=0, meaning no session key was negotiated. Common PtH tools produce this,
+   but so do legitimate applications, so it narrows the search and proves nothing alone.
+3. Keep sources that reach multiple targets, or repeat, and rank them by number of targets
+A workstation-name mismatch is not scored: every network logon comes from another machine.
 
 FALSE POSITIVES:
 - Service accounts performing legitimate NTLM authentication
+- Outlook Web Access and other proxied logons, which also log Key_Length=0
 - Legacy applications requiring NTLM
 - Network scanning/monitoring tools
 - Load balancers with NTLM passthrough
@@ -49,7 +53,7 @@ FALSE POSITIVES:
 - Cross-forest authentication scenarios
 
 RECOMMENDED RESPONSE:
-1. **IMMEDIATE**: Isolate source system from network
+1. Confirm the account and source are not a known NTLM application, then isolate the source system
 2. Force password reset for affected account
 3. Revoke all active sessions for compromised account
 4. Review all systems accessed for persistence mechanisms
@@ -68,7 +72,7 @@ INVESTIGATION QUERIES:
 CRITICAL INDICATORS:
 High confidence PtH when combined with:
 - Recent Mimikatz detection on source
-- Key_Length=0 consistently
+- On the source host: event 4624 with Logon_Type=9 and Logon_Process=seclogo (new credentials logon)
 - Rapid authentication across multiple systems
 - Account not typically used for network authentication
 - Source is workstation, not server
@@ -76,7 +80,7 @@ High confidence PtH when combined with:
 
 DATA SOURCES REQUIRED:
 - Windows Security Event Log (EventCode 4624 - Successful Logon)
-- Network logon types (LogonType 3)
+- Network logons (Logon_Type 3) collected from member servers and workstations, not only DCs
 - NTLM authentication logging enabled
 - Enhanced logon auditing configured
 
@@ -102,4 +106,4 @@ COMPLEMENTARY DETECTIONS:
 - Unusual process accessing LSASS
 - Lateral movement via SMB
 - Administrative tool usage (PSExec, WMI)
-*/
+```

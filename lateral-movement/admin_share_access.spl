@@ -1,16 +1,17 @@
-/*
+```
 Detection Rule: Suspicious Administrative Share Access
 Author: Bryan Jorge
-MITRE ATT&CK: T1021.002 - SMB/Windows Admin Shares
+MITRE ATT&CK: T1021.002 - Remote Services: SMB/Windows Admin Shares
 Severity: Medium
 Description: Detects access to administrative shares (C$, ADMIN$) potentially indicating lateral movement reconnaissance
-*/
+```
 
-index=windows sourcetype="WinEventLog:Security" EventCode=5140 Share_Name IN ("\\\\*\\C$", "\\\\*\\ADMIN$", "\\\\*\\IPC$")
-| rex field=Share_Name "\\\\\\\\(?<target_host>[^\\]+)\\\\(?<share>[^\\]+)"
+index=windows source="WinEventLog:Security" EventCode=5140 Share_Name IN ("\\\\*\\C$", "\\\\*\\ADMIN$")
+| rex field=Share_Name "\\\\(?<share>[^\\\\]+)$"
 | eval share=upper(share)
-| where share IN ("C$", "ADMIN$", "IPC$")
-| stats count dc(target_host) as unique_targets values(target_host) as targets values(share) as shares_accessed earliest(_time) as first_access latest(_time) as last_access by src_ip Account_Name
+| eval src_ip=coalesce(src_ip, Source_Address)
+```The event logs the share as \\*\C$ with a literal asterisk, so the target is the host that logged it```
+| stats count dc(Computer) as unique_targets values(Computer) as targets values(share) as shares_accessed earliest(_time) as first_access latest(_time) as last_access by src_ip Account_Name
 | where unique_targets > 3 OR count > 10
 | eval access_timespan=tostring(last_access-first_access, "duration")
 | eval severity=case(
@@ -22,11 +23,12 @@ index=windows sourcetype="WinEventLog:Security" EventCode=5140 Share_Name IN ("\
 | table first_access last_access src_ip Account_Name count unique_targets targets shares_accessed access_timespan severity mitre_attack
 | sort - unique_targets
 
-/*
+```
 TUNING PARAMETERS:
 - unique_targets > 3: Number of systems accessed (3-5 typical for alerting)
 - count > 10: Total access attempts threshold
-- Time window: Consider adding time-based correlation (e.g., span=1h)
+- Time window: There is no time bucket, so the counts cover the whole search window. Schedule it over about 1 hour.
+- IPC$ is left out because ordinary domain traffic opens it constantly. Add "\\\\*\\IPC$" to the Share_Name list to include it.
 - Whitelist legitimate access: | where NOT (Account_Name="svc_backup" AND src_ip="10.0.1.100")
 
 FALSE POSITIVES:
@@ -49,9 +51,9 @@ RECOMMENDED RESPONSE:
 
 INVESTIGATION QUERIES:
 - File access after share mount: index=windows EventCode=5145 src_ip=<IP> | head 100
-- Check for remote execution: index=windows EventCode=4688 src_ip=<IP>
+- Check for remote execution: index=windows EventCode=4688 Computer=<target_host> (4688 has no source address)
 - Account activity timeline: index=windows Account_Name=<username> earliest=-24h | sort _time
-- Network mapping: index=windows EventCode=5140 src_ip=<IP> | stats count by target_host
+- Network mapping: index=windows EventCode=5140 src_ip=<IP> | stats count by Computer
 
 ATTACK CONTEXT:
 Administrative share access is often reconnaissance before:
@@ -69,7 +71,7 @@ DATA SOURCES REQUIRED:
 
 DETECTION VARIANTS:
 Consider also monitoring:
-- Failed admin share access attempts (EventCode 5145 with failures)
+- Failed admin share access attempts (5140/5145 with Keywords="Audit Failure")
 - SYSVOL/NETLOGON share access patterns
 - Share access from unusual source networks
 - After-hours admin share access
@@ -96,4 +98,4 @@ PREVENTION MEASURES:
 - Enable enhanced auditing for share access
 - Monitor privileged account usage
 - Implement least privilege access model
-*/
+```

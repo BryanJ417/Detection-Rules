@@ -1,31 +1,36 @@
-/*
+```
 Detection Rule: PSExec Remote Execution Detection
 Author: Bryan Jorge
-MITRE ATT&CK: T1021.002 - SMB/Windows Admin Shares, T1569.002 - Service Execution
+MITRE ATT&CK: T1021.002 - Remote Services: SMB/Windows Admin Shares, T1569.002 - System Services: Service Execution
 Severity: High
 Description: Detects PSExec usage for remote command execution, common lateral movement technique
-*/
+```
 
-(index=windows sourcetype="WinEventLog:System" EventCode=7045 Service_Name="PSEXESVC")
+(index=windows source="WinEventLog:System" EventCode=7045 Service_Name="PSEXESVC")
 OR
 (index=sysmon EventCode=1 (Image="*\\psexec.exe" OR Image="*\\psexec64.exe" OR CommandLine="*psexec*"))
 OR
-(index=windows sourcetype="WinEventLog:Security" EventCode=5145 Share_Name="\\\\*\\IPC$" Relative_Target_Name="PSEXESVC*")
+(index=windows source="WinEventLog:Security" EventCode=5145 Share_Name="\\\\*\\IPC$" Relative_Target_Name="PSEXESVC*")
 | eval detection_method=case(
     EventCode=7045, "Service Creation",
     EventCode=1, "Process Execution",
     EventCode=5145, "Network Share Access",
     1=1, "Unknown"
 )
-| stats values(detection_method) as detection_methods values(User) as users values(CommandLine) as commands by _time Computer src_ip
+| eval src_ip=coalesce(src_ip, Source_Address), User=coalesce(User, mvindex(Account_Name,0))
+| bin _time span=5m
+```Only 5145 has a source address, so src_ip is collected here and not used as a group-by field```
+| stats values(detection_method) as detection_methods values(User) as users values(CommandLine) as commands values(src_ip) as src_ip by _time Computer
 | eval severity="High"
 | eval mitre_attack="T1021.002 - SMB/Windows Admin Shares, T1569.002 - Service Execution"
 | table _time Computer src_ip users detection_methods commands severity mitre_attack
 
-/*
+```
 TUNING PARAMETERS:
-- Can whitelist authorized PSExec usage: | where NOT (src_ip IN ("10.0.1.100") AND User="admin_account")
-- Adjust time correlation window if using transaction command
+- Can whitelist authorized PSExec usage: | where NOT (src_ip="10.0.1.100" AND users="admin_account")
+- bin span=5m: Groups the service, process and share events from one host into one alert
+- src_ip is empty when only 7045 or Sysmon events were seen. Computer is the target for 7045/5145 and the source for psexec.exe itself.
+- PsExec -r renames the service, which avoids the PSEXESVC matches
 - Consider adding dest_ip field for lateral movement mapping
 
 FALSE POSITIVES:
@@ -64,4 +69,4 @@ RELATED DETECTIONS:
 - Remote WMI execution (wmic.exe usage)
 - Remote PowerShell sessions (winrs.exe, Enter-PSSession)
 - RDP connections (EventCode 4624 LogonType 10)
-*/
+```

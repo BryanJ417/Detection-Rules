@@ -1,92 +1,115 @@
-/*
+```
 Detection Rule: Azure Privileged Role Assignment Outside PIM
 Author: Bryan Jorge
 MITRE ATT&CK: T1098.003 - Account Manipulation: Additional Cloud Roles
 Severity: Critical
-Description: Detects assignment of high-privilege Azure AD or Azure RBAC roles
+Description: Detects assignment of high-privilege Entra ID or Azure RBAC roles
 outside of Privileged Identity Management (PIM) workflows, or permanent
 assignments that bypass PIM's time-limited activation model. Attackers who
 gain access to a Global Administrator account will often make direct role
-assignments to backdoor accounts for persistent elevated access. All
-permanent direct assignments to the monitored high-privilege roles should
-be treated as high-confidence malicious activity in environments with PIM.
-*/
+assignments to backdoor accounts for persistent elevated access. Where
+PIM is fully adopted, a direct assignment to one of the monitored roles should be
+rare and always reviewed. PIM activity is reported too, with a lower score.
+```
 
-index=azure_activity sourcetype="azure:audit"
-    (operationName="Add member to role"
-     OR operationName="Add eligible member to role"
-     OR operationName="Microsoft.Authorization/roleAssignments/write"
-     OR operationName="Activate eligible assignment")
-    resultType="Success"
+(index=azure_aad sourcetype="azure:monitor:aad" category="AuditLogs" properties.result="success"
+    operationName IN ("Add member to role",
+                      "Add eligible member to role",
+                      "Add eligible member to role in PIM completed*",
+                      "Add member to role in PIM completed*",
+                      "Add member to role completed (PIM activation)"))
+OR
+(index=azure_activity sourcetype="azure:monitor:activity"
+    operationName="Microsoft.Authorization/roleAssignments/write")
+
+```Azure RBAC logs a Start event with the request body and a Success event without it.
+Join them on correlationId, then keep the Start event of assignments that succeeded```
+| eval is_rbac=if(lower(operationName)="microsoft.authorization/roleassignments/write", 1, 0)
+| eventstats max(eval(if(resultType="Success", 1, 0))) AS rbac_succeeded by correlationId
+| where is_rbac=0 OR (resultType="Start" AND rbac_succeeded=1)
+| eval request_body=coalesce('properties.requestbody', 'properties.eventProperties.requestbody')
+| eval role_definition_id=lower(coalesce(
+    spath(request_body, "Properties.RoleDefinitionId"),
+    spath(request_body, "properties.roleDefinitionId")))
 
 | eval actor=coalesce(
-    properties.initiatedBy.user.userPrincipalName,
-    properties.initiatedBy.app.displayName,
+    'properties.initiatedBy.user.userPrincipalName',
+    'properties.initiatedBy.app.displayName',
+    'identity.claims.http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn',
+    'identity.claims.appid',
     "unknown_actor")
 
 | eval target_user=coalesce(
-    spath(properties.targetResources{0}, "userPrincipalName"),
-    spath(properties.targetResources{0}, "displayName"))
+    mvindex('properties.targetResources{}.userPrincipalName', 0),
+    spath(request_body, "Properties.PrincipalId"),
+    spath(request_body, "properties.principalId"),
+    mvindex('properties.targetResources{}.displayName', 0))
 
-| eval role_assigned=spath(properties.targetResources{1}, "displayName")
+```RBAC logs a role GUID. Entra logs the name, either as a quoted modified property or,
+for PIM operations, as the display name of a target resource```
+| eval rbac_role=case(
+    match(role_definition_id, "8e3af657-a8ff-443c-a75c-2fe8c4bcb635$"), "Owner",
+    match(role_definition_id, "b24988ac-6180-42a0-ab88-20f7382dd24c$"), "Contributor",
+    match(role_definition_id, "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9$"), "User Access Administrator",
+    match(role_definition_id, "f58310d9-a9f6-439a-9e8d-f62e7b41a168$"), "Role Based Access Control Administrator")
+| eval role_candidates=mvappend(
+    'properties.targetResources{}.modifiedProperties{}.newValue',
+    'properties.targetResources{}.displayName',
+    rbac_role)
 
+```Keep high-privilege roles only```
+| eval role_assigned=trim(mvindex(mvfilter(match(role_candidates,
+    "^\"?(Global Administrator|Privileged Role Administrator|Privileged Authentication Administrator|Application Administrator|Exchange Administrator|User Access Administrator|Role Based Access Control Administrator|Security Administrator|Hybrid Identity Administrator|Cloud Application Administrator|Owner|Contributor|SharePoint Administrator)\"?$")), 0), "\"")
+| where isnotnull(role_assigned)
+
+```PIM also writes a plain "Add member to role" event, with MS-PIM as the initiator```
 | eval assignment_type=case(
-    operationName="Add eligible member to role",              "PIM Eligible Assignment",
-    operationName="Activate eligible assignment",             "PIM Activation",
-    operationName="Add member to role",                       "Permanent Direct Assignment",
-    operationName="Microsoft.Authorization/roleAssignments/write", "Azure RBAC Assignment",
-    1==1,                                                     "Unknown")
+    is_rbac=1,                                                     "Azure RBAC Assignment",
+    operationName="Add member to role completed (PIM activation)", "PIM Activation",
+    match(operationName, "^Add eligible member to role"),          "PIM Eligible Assignment",
+    match(operationName, "^Add member to role in PIM completed"),  "PIM Active Assignment",
+    actor="MS-PIM",                                                "PIM Activation",
+    1==1,                                                          "Permanent Direct Assignment")
 
-| eval scope=properties.targetResources{0}.id
-
-/* Flag high-privilege roles */
-| eval is_privileged=if(match(role_assigned,
-    "Global Administrator|Privileged Role Administrator|" .
-    "Application Administrator|Exchange Administrator|" .
-    "User Access Administrator|Security Administrator|" .
-    "Hybrid Identity Administrator|Cloud Application Administrator|" .
-    "Owner|Contributor|SharePoint Administrator"),
-    1, 0)
-
-| where is_privileged=1
-
+| eval scope=coalesce('identity.authorization.scope', mvindex('properties.targetResources{}.id', 0))
+| eval actor_ip=coalesce('properties.initiatedBy.user.ipAddress', callerIpAddress)
 | eval is_pim_bypass=if(assignment_type="Permanent Direct Assignment", 1, 0)
 
-/* Score based on role sensitivity and whether PIM was bypassed */
-| eval risk_score=0
-| eval risk_score=if(is_pim_bypass=1 AND
-    match(role_assigned,"Global Administrator|Privileged Role Administrator"), risk_score+70, risk_score)
-| eval risk_score=if(is_pim_bypass=1 AND
-    match(role_assigned,"Owner|User Access Administrator"),                    risk_score+60, risk_score)
-| eval risk_score=if(is_pim_bypass=1,                                         risk_score+45, risk_score)
-| eval risk_score=if(match(role_assigned,
-    "Global Administrator|Privileged Role Administrator"),                     risk_score+30, risk_score)
-| eval risk_score=if(match(role_assigned, "Owner"),                           risk_score+20, risk_score)
-| eval risk_score=if(assignment_type="Azure RBAC Assignment",                 risk_score+10, risk_score)
+```Highest matching tier only; separate factors are added after it```
+| eval is_top_role=if(match(role_assigned, "^(Global|Privileged Role|Privileged Authentication) Administrator$"), 1, 0)
+| eval risk_score=case(
+    is_pim_bypass=1 AND is_top_role=1, 70,
+    is_pim_bypass=1,                   45,
+    is_top_role=1,                     30,
+    match(role_assigned, "^(Owner|User Access Administrator|Role Based Access Control Administrator)$"), 20,
+    1==1,                              0)
+| eval risk_score=if(assignment_type="Azure RBAC Assignment", risk_score+10, risk_score)
 
 | stats
     count                       AS assignment_count,
     values(role_assigned)       AS roles_assigned,
     values(assignment_type)     AS assignment_types,
     values(target_user)         AS target_users,
-    values(sourceIPAddress)     AS actor_ips,
+    values(actor_ip)            AS actor_ips,
     values(scope)               AS scopes,
     min(_time)                  AS first_seen,
     max(_time)                  AS last_seen
     by actor, is_pim_bypass, risk_score
 
+| eval _time=last_seen
 | eval alert_title="Privileged Role Assignment Detected: " . actor
 | table _time, alert_title, actor, roles_assigned, target_users,
         assignment_types, is_pim_bypass, scopes,
         actor_ips, assignment_count, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
-- role_assigned exclusions: Remove lower-risk roles (Contributor) from is_privileged
-  check if they produce excessive volume in your environment
+- role_assigned exclusions: Remove lower-risk roles (Contributor) from the role list if they produce excessive volume in your environment
 - PIM-only environments: Add | where is_pim_bypass=1 to alert only on PIM bypass events
   if your org has fully adopted PIM
+- Azure RBAC assignments are never marked as PIM bypass, because the activity log does not show
+  whether the assignment is permanent. target_users holds an object ID for them
 - Whitelist examples:
   | where NOT match(actor, "ProvisioningConnector|HRSyncApp|IdentityGovernance")
   | where NOT match(roles_assigned, "Contributor|Reader")
@@ -101,24 +124,24 @@ RECOMMENDED RESPONSE:
 1. Verify whether a change management ticket exists for this role assignment
 2. Confirm the actor's identity and whether their account may be compromised
 3. Review what the newly privileged account has done since the assignment was made
-4. Immediately remove the unauthorized role assignment via Entra ID portal
+4. If unauthorized, remove the role assignment in the Entra admin center or Azure portal
 5. Revoke all active sessions for the target account that received the elevated role
 6. Audit all changes made by the actor and target account since the assignment
 
 INVESTIGATION QUERIES:
-- Actor's full audit trail: index=azure_activity sourcetype="azure:audit"
+- Actor's full audit trail: index=azure_aad sourcetype="azure:monitor:aad" category="AuditLogs"
   properties.initiatedBy.user.userPrincipalName=<actor> earliest=-48h
-  | table _time, operationName, resultType, properties.targetResources{0}.displayName
-- Target account actions post-assignment: index=azure_activity sourcetype="azure:audit"
+  | table _time, operationName, properties.result, properties.targetResources{}.displayName
+- Target account actions post-assignment: index=azure_aad sourcetype="azure:monitor:aad" category="AuditLogs"
   properties.initiatedBy.user.userPrincipalName=<target_user> earliest=<first_seen>
-  | table _time, operationName, properties
-- OAuth consents by new admin: index=azure_aad sourcetype="azure:aad:audit"
+  | table _time, operationName, properties.targetResources{}.displayName
+- OAuth consents by new admin: index=azure_aad sourcetype="azure:monitor:aad" category="AuditLogs"
   operationName="Consent to application"
   properties.initiatedBy.user.userPrincipalName=<target_user> earliest=<first_seen>
-  | table _time, properties.targetResources{0}.displayName
+  | table _time, properties.targetResources{}.displayName
 
 DATA SOURCES REQUIRED:
-- Azure Entra ID Audit Logs (streamed via Diagnostic Settings to Event Hub → Splunk)
+- Microsoft Entra ID Audit Logs (streamed via Diagnostic Settings to Event Hub → Splunk)
 - Azure Activity Logs for RBAC assignment events
 
 HIGH-RISK INDICATORS:
@@ -136,8 +159,9 @@ PREVENTION MEASURES:
 RELATED TECHNIQUES:
 - T1078.004 - Valid Accounts: Cloud Accounts
 - T1136.003 - Create Account: Cloud Account
-- T1548.005 - Temporary Elevated Cloud Access
+- T1548.005 - Abuse Elevation Control Mechanism: Temporary Elevated Cloud Access
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

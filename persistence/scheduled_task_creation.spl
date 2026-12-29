@@ -1,24 +1,30 @@
-/*
+```
 Detection Rule: Suspicious Scheduled Task Persistence
 Author: Bryan Jorge
-MITRE ATT&CK: T1053.005 - Scheduled Task/Job
+MITRE ATT&CK: T1053.005 - Scheduled Task/Job: Scheduled Task
 Severity: Medium
 Description: Detects creation of scheduled tasks with suspicious characteristics indicating persistence mechanism
-*/
+```
 
-(index=windows sourcetype="WinEventLog:Security" EventCode=4698)
+(index=windows source="WinEventLog:Security" EventCode=4698)
 OR
-(index=sysmon EventCode=1 (Image="*\\schtasks.exe" OR ParentImage="*\\schtasks.exe"))
-| rex field=Task_Name "(?<task_name>[^\\]+$)"
-| rex field=CommandLine "(?i)/create.*?/tn\s+\"?(?<created_task>[^\"]+)\"?"
+(index=sysmon EventCode=1 Image="*\\schtasks.exe" CommandLine="*create*")
+```4698 holds the task XML. Score only its Exec block: the XML namespace contains "http" in every task```
+| eval task_xml=coalesce(Message, Task_Content)
+| rex field=task_xml "(?is)<Exec>(?<task_action>.*?)</Exec>"
+```Sysmon has no task fields, so take the name and action from the schtasks command line```
+| rex field=CommandLine "(?i)/tn\s+(?:\"(?<tn_quoted>[^\"]+)\"|(?<tn_plain>\S+))"
+| eval Task_Name=coalesce(Task_Name, tn_quoted, tn_plain)
+| eval Task_Content=if(EventCode=1, CommandLine, task_action)
+| eval creator=coalesce(mvindex(Account_Name,0), User)
 | eval suspicious_indicators=0
 | eval suspicious_indicators=if(match(Task_Content, "(?i)(powershell|cmd\.exe|wscript|cscript|mshta|regsvr32|rundll32)"), suspicious_indicators+1, suspicious_indicators)
-| eval suspicious_indicators=if(match(Task_Content, "(?i)(http|https|ftp|\\\\\\\\)"), suspicious_indicators+1, suspicious_indicators)
+| eval suspicious_indicators=if(match(Task_Content, "(?i)(https?:|ftp:|\\\\\\\\)"), suspicious_indicators+1, suspicious_indicators)
 | eval suspicious_indicators=if(match(Task_Content, "(?i)(-enc|-encodedcommand|-w hidden|-windowstyle hidden)"), suspicious_indicators+1, suspicious_indicators)
 | eval suspicious_indicators=if(match(Task_Content, "(?i)(appdata|temp|public|programdata)"), suspicious_indicators+1, suspicious_indicators)
-| eval suspicious_indicators=if(match(Task_Name, "(?i)(update|windows|system|microsoft|service)") AND NOT match(Task_Name, "^Microsoft"), suspicious_indicators+1, suspicious_indicators)
+| eval suspicious_indicators=if(match(Task_Name, "(?i)(update|windows|system|microsoft|service)") AND NOT match(Task_Name, "(?i)^\\\\?Microsoft\\\\"), suspicious_indicators+1, suspicious_indicators)
 | where suspicious_indicators >= 2
-| stats values(Task_Name) as task_names values(Task_Content) as task_commands values(User) as creator earliest(_time) as created_time by Computer suspicious_indicators
+| stats values(Task_Name) as task_names values(Task_Content) as task_commands values(creator) as creator earliest(_time) as created_time by Computer suspicious_indicators
 | eval severity=case(
     suspicious_indicators >= 4, "High",
     suspicious_indicators = 3, "Medium",
@@ -28,11 +34,12 @@ OR
 | table created_time Computer creator task_names suspicious_indicators task_commands severity mitre_attack
 | sort - suspicious_indicators
 
-/*
+```
 TUNING PARAMETERS:
 - suspicious_indicators >= 2: Threshold for alerting (2-3 recommended)
 - Whitelist known-good tasks: | where NOT task_names IN ("LegitimateTask1", "LegitimateTask2")
 - Adjust regex patterns based on environmental false positives
+- Tasks that run a COM handler have no Exec block and are not scored
 
 SUSPICIOUS INDICATORS SCORED:
 1. Execution of scripting engines (PowerShell, cmd, wscript, mshta, etc.)
@@ -60,8 +67,8 @@ RECOMMENDED RESPONSE:
 8. Search for similar tasks across environment
 
 INVESTIGATION QUERIES:
-- View task execution: index=windows EventCode=4688 Process_Name="*schtasks.exe*"
-- Check task runs: index=windows EventCode=4698 OR EventCode=4702 Task_Name=<task_name>
+- schtasks.exe usage: index=windows EventCode=4688 New_Process_Name="*schtasks.exe"
+- Task created or updated: index=windows (EventCode=4698 OR EventCode=4702) Task_Name=<task_name>
 - Find task file: index=sysmon EventCode=11 TargetFilename="*\\Tasks\\<task_name>"
 
 DETECTION ENHANCEMENTS:
@@ -73,7 +80,8 @@ Consider also monitoring:
 - Tasks with no triggers (one-time execution)
 
 DATA SOURCES REQUIRED:
-- Windows Security Event Log (EventCode 4698 - Scheduled Task Created)
+- Windows Security Event Log (EventCode 4698 - Scheduled Task Created), with the
+  "Audit Other Object Access Events" subcategory enabled
 - Sysmon (EventCode 1 - Process Creation for schtasks.exe)
 - Task Scheduler operational logs
 - Command line logging enabled
@@ -90,4 +98,4 @@ RELATED TECHNIQUES:
 - Windows Services (T1543.003)
 - WMI Event Subscription (T1546.003)
 - Startup Folder (T1547.001)
-*/
+```

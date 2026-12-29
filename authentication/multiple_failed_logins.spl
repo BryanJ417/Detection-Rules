@@ -1,20 +1,24 @@
-/*
+```
 Detection Rule: Multiple Failed Logins Across Accounts
 Author: Bryan Jorge
-MITRE ATT&CK: T1110.001 - Password Guessing, T1110.003 - Password Spraying
+MITRE ATT&CK: T1110.001 - Brute Force: Password Guessing, T1110.003 - Brute Force: Password Spraying
 Severity: High
-Description: Detects single source attempting authentication against multiple user accounts with failed logins, indicating password spraying or credential stuffing attack
-*/
+Description: Detects single source attempting authentication against multiple user accounts with failed logins, indicating password spraying or guessing
+```
 
-index=windows sourcetype="WinEventLog:Security" EventCode=4625
+index=windows source="WinEventLog:Security" EventCode=4625
+| eval Account_Name=mvindex(Account_Name,-1) ```4625 lists two Account_Name values: the subject, then the account that failed to log on```
+| eval src_ip=coalesce(src_ip, Source_Network_Address)
+| where src_ip!="-"
+| eval event_time=_time ```keep the real time; bin overwrites _time with the bucket start```
 | bin _time span=10m
-| stats dc(Account_Name) as unique_accounts count as total_attempts values(Account_Name) as targeted_accounts earliest(_time) as first_attempt latest(_time) as last_attempt by _time src_ip Computer
+| stats dc(Account_Name) as unique_accounts count as total_attempts values(Account_Name) as targeted_accounts min(event_time) as first_attempt max(event_time) as last_attempt by _time src_ip Computer
 | where unique_accounts >= 5
 | eval attack_duration=tostring(last_attempt-first_attempt, "duration")
 | eval attempts_per_account=round(total_attempts/unique_accounts, 2)
 | eval attack_type=case(
     attempts_per_account < 3 AND unique_accounts >= 10, "Password Spraying",
-    attempts_per_account >= 5 AND unique_accounts >= 5, "Credential Stuffing",
+    attempts_per_account >= 5, "Password Guessing",
     1=1, "Multiple Account Targeting"
 )
 | eval severity=case(
@@ -24,13 +28,12 @@ index=windows sourcetype="WinEventLog:Security" EventCode=4625
 )
 | eval mitre_attack=case(
     attack_type="Password Spraying", "T1110.003 - Password Spraying",
-    attack_type="Credential Stuffing", "T1110.004 - Credential Stuffing",
     1=1, "T1110.001 - Password Guessing"
 )
 | table first_attempt last_attempt src_ip Computer unique_accounts total_attempts attempts_per_account attack_duration attack_type targeted_accounts severity mitre_attack
 | sort - unique_accounts
 
-/*
+```
 TUNING PARAMETERS:
 - span=10m: Time window for correlation (5-20 minutes typical)
 - unique_accounts >= 5: Minimum unique accounts targeted (3-10 recommended)
@@ -41,10 +44,13 @@ ATTACK TYPE CLASSIFICATION:
 - Password Spraying: Few attempts per account, many accounts (< 3 attempts/account, 10+ accounts)
   Attackers try common passwords against many accounts to avoid lockout
   
-- Credential Stuffing: Multiple attempts per account (5+ attempts/account, 5+ accounts)
-  Attackers use leaked credential lists from other breaches
+- Password Guessing: Many attempts per account (5+ attempts/account, 5+ accounts)
+  Attackers work through a password list against each account
   
 - Multiple Account Targeting: General pattern of targeting various accounts
+
+- Credential Stuffing (T1110.004) is not labelled separately. It usually makes one attempt per
+  leaked username/password pair, so in event 4625 it looks the same as spraying.
 
 FALSE POSITIVES:
 - Help desk password reset operations
@@ -83,13 +89,10 @@ High confidence when:
 - Attempts use common passwords (if you have visibility)
 
 CREDENTIAL STUFFING INDICATORS:
-High confidence when:
-- 5+ attempts per account
-- Attempts use varied passwords (if visible in logs)
+Consider stuffing instead of spraying when:
+- About one attempt per account
+- Many targeted usernames do not exist here (Sub_Status 0xC0000064), as with a list from another breach
 - Source is external IP
-- Multiple accounts from same organization/domain
-- Timing suggests automated tool usage
-- User-Agent strings indicate bot/script
 
 DATA SOURCES REQUIRED:
 - Windows Security Event Log (EventCode 4625 - Failed Logon)
@@ -101,20 +104,15 @@ DATA SOURCES REQUIRED:
 DETECTION VARIANTS:
 
 Variant 1: Focus on External Sources
-```spl
-| where NOT (src_ip LIKE "10.*" OR src_ip LIKE "192.168.*" OR src_ip LIKE "172.16.*")
-```
+| where NOT (cidrmatch("10.0.0.0/8", src_ip) OR cidrmatch("172.16.0.0/12", src_ip) OR cidrmatch("192.168.0.0/16", src_ip))
 
-Variant 2: Privilege Account Focus
-```spl
-| where match(Account_Name, "(?i)(admin|adm|svc|service|sa)")
-```
+Variant 2: Privilege Account Focus (add before the stats command)
+| where match(Account_Name, "(?i)(admin|adm|svc|service)")
 
 Variant 3: Time-Based Analysis
-```spl
-| eval business_hours=if(date_hour>=9 AND date_hour<=17 AND date_wday>=1 AND date_wday<=5, "yes", "no")
-| eval severity=if(business_hours="no", "High", severity)
-```
+| eval hour=tonumber(strftime(first_attempt,"%H")), weekday=tonumber(strftime(first_attempt,"%w"))
+| eval business_hours=if(hour>=9 AND hour<17 AND weekday>=1 AND weekday<=5, "yes", "no")
+| eval severity=if(business_hours="no" AND severity="Medium", "High", severity)
 
 ENVIRONMENTAL CONSIDERATIONS:
 - Large organizations: Increase unique_accounts threshold (10-15)
@@ -171,36 +169,30 @@ Combine with:
 
 ADVANCED ANALYSIS:
 Calculate spray pattern confidence score:
-```spl
 | eval pattern_score=0
 | eval pattern_score=if(attempts_per_account < 3, pattern_score+20, pattern_score)
 | eval pattern_score=if(unique_accounts >= 20, pattern_score+30, pattern_score)
-| eval pattern_score=if(attack_duration > 300, pattern_score+20, pattern_score)
-| eval pattern_score=if(match(src_ip, "^(?!10\.|192\.168\.|172\.16\.)"), pattern_score+30, pattern_score)
+| eval pattern_score=if(last_attempt-first_attempt > 300, pattern_score+20, pattern_score)
+| eval pattern_score=if(cidrmatch("10.0.0.0/8", src_ip) OR cidrmatch("172.16.0.0/12", src_ip) OR cidrmatch("192.168.0.0/16", src_ip), pattern_score, pattern_score+30)
 | eval confidence=case(
     pattern_score >= 80, "Very High",
     pattern_score >= 60, "High",
     pattern_score >= 40, "Medium",
     1=1, "Low"
 )
-```
 
 REGULATORY COMPLIANCE:
-This detection helps satisfy:
-- PCI DSS Requirement 8.1.6: Limit repeated access attempts
+Related control:
 - NIST 800-53 AC-7: Unsuccessful Logon Attempts
-- CIS Controls 16.11: Monitor Authentication Attempts
-- HIPAA: Access Control (45 CFR § 164.312(a)(2)(i))
 
 REAL-WORLD ATTACK EXAMPLES:
-- Citrix password spraying campaigns (CVE-2019-19781 exploitation)
 - Office 365 password spraying (common technique)
 - VPN authentication attacks
 - OWA (Outlook Web Access) spraying
-- Kerberos pre-authentication attacks
+- Kerberos pre-authentication attacks (logged as event 4771 on domain controllers, not 4625)
 
 RESPONSE PLAYBOOK CHECKLIST:
-□ Identify attack type (spraying vs stuffing)
+□ Identify attack type (spraying vs guessing)
 □ Determine if attack is ongoing
 □ Check for successful authentications
 □ Block source IP if external
@@ -212,4 +204,4 @@ RESPONSE PLAYBOOK CHECKLIST:
 □ Report to management
 □ Review related systems
 □ Implement additional controls
-*/
+```

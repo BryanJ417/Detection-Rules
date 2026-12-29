@@ -1,31 +1,33 @@
-/*
+```
 Detection Rule: AWS Cross-Account Role Assumption Chaining
 Author: Bryan Jorge
-MITRE ATT&CK: T1548.005 - Abuse Elevation Control: Temporary Elevated Cloud Access
+MITRE ATT&CK: T1548.005 - Abuse Elevation Control Mechanism: Temporary Elevated Cloud Access
               T1078.004 - Valid Accounts: Cloud Accounts
 Severity: High
-Description: Detects role assumption chains where a principal assumes one role
-then uses that role to assume another — especially across account boundaries.
+Description: Detects activity consistent with role chaining, where a principal
+assumes one role then uses it to assume another, especially across accounts.
 Attackers use chaining to pivot from a low-privilege initial foothold to a
 highly privileged role in a target account while obscuring the original identity.
 This rule flags 3 or more AssumeRole calls within a 10-minute window, or any
 AssumedRole-type principal making cross-account role assumptions.
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     eventName="AssumeRole"
-    errorCode=""
+    (NOT errorCode=* OR errorCode="success")
+```errorCode is absent from successful calls; the AWS add-on may fill it with "success"```
 
-| eval actor=coalesce(userIdentity.userName, userIdentity.principalId)
-| eval actor_account=userIdentity.accountId
-| eval actor_type=userIdentity.type
-| eval assumed_role_arn=requestParameters.roleArn
-| eval session_name=requestParameters.roleSessionName
+| eval actor=coalesce('userIdentity.userName', 'userIdentity.principalId')
+| eval actor_account='userIdentity.accountId'
+| eval actor_type='userIdentity.type'
+| eval assumed_role_arn='requestParameters.roleArn'
+| eval session_name='requestParameters.roleSessionName'
 | eval assumed_account=mvindex(split(assumed_role_arn, ":"), 4)
 
 | eval is_cross_account=if(actor_account!=assumed_account, 1, 0)
 
-/* Aggregate over 10-minute windows to catch rapid chaining */
+```Aggregate over 10-minute windows; event_time keeps the real time```
+| eval event_time=_time
 | bin _time span=10m
 | stats
     count                        AS assume_count,
@@ -36,19 +38,21 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     values(session_name)         AS session_names,
     values(sourceIPAddress)      AS source_ips,
     sum(is_cross_account)        AS cross_account_hops,
-    min(_time)                   AS first_seen,
-    max(_time)                   AS last_seen
+    min(event_time)              AS first_seen,
+    max(event_time)              AS last_seen
     by actor, actor_type, actor_account, _time
 
 | where assume_count >= 3 OR (cross_account_hops >= 1 AND actor_type="AssumedRole")
 
-/* Score based on chain depth, account spread, and actor type */
-| eval risk_score=0
-| eval risk_score=if(assume_count >= 5 AND distinct_accounts >= 2,  risk_score+60, risk_score)
-| eval risk_score=if(assume_count >= 3 AND distinct_accounts >= 2,  risk_score+40, risk_score)
+```Highest matching tier only; separate factors are added after it```
+| eval risk_score=case(
+    assume_count >= 5 AND distinct_accounts >= 2, 60,
+    assume_count >= 3 AND distinct_accounts >= 2, 40,
+    assume_count >= 3,                            20,
+    1==1,                                         0)
 | eval risk_score=if(cross_account_hops >= 1 AND actor_type="AssumedRole", risk_score+35, risk_score)
-| eval risk_score=if(assume_count >= 3 AND distinct_accounts < 2,   risk_score+20, risk_score)
-| eval risk_score=if(match(session_names, "^[a-z0-9]{8,}$"),        risk_score+10, risk_score)
+| eval risk_score=if(isnotnull(mvfind(session_names, "^[a-z0-9]{8,}$")), risk_score+10, risk_score)
+| eval risk_score=min(risk_score, 100)
 
 | eval alert_title="Role Assumption Chain Detected: " . actor
 | table _time, alert_title, actor, actor_type, actor_account,
@@ -57,26 +61,30 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
         cross_account_hops, source_ips, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - assume_count threshold: Raise to 5 in large environments with complex CI/CD pipelines
 - cross_account_hops: Remove the AssumedRole condition if your org uses federated roles heavily
 - Time window span: Widen to 30m if your pipelines perform sequential role assumptions slowly
+- Scope: Each hop has a new principalId, so the rule finds one hop at a time and does not link
+  a whole chain. Follow the chain with the investigation queries below.
 - Whitelist examples:
   | where NOT match(actor, "CodePipeline|GitHubActions|JenkinsRole|TerraformCloud")
-  | where NOT match(assumed_role_arn, "arn:aws:iam::<known-mgmt-account>")
+  | where actor_account!="<known-mgmt-account>"
 
 FALSE POSITIVES:
 - CI/CD pipelines assuming multiple roles for multi-environment deployments (dev→staging→prod)
 - AWS Organizations management account tools reading across member accounts
-- Security tooling (Config aggregator, Security Hub, GuardDuty master) performing multi-account reads
+- Security tooling (Config aggregator, Security Hub, GuardDuty administrator account) performing multi-account reads
 - AWS SSO/IAM Identity Center session vending across accounts
 
 RECOMMENDED RESPONSE:
 1. Map the full assumption chain — trace actor → role1 → role2 → final target role
 2. Identify the originating identity and confirm it is authorized for cross-account access
 3. Determine what API actions were performed under each assumed role session
-4. If confirmed malicious: revoke all STS tokens via aws sts revoke-session
+4. If confirmed malicious: revoke the role's sessions. STS has no revoke command. In the IAM console use
+   Role > Revoke sessions, or attach an inline policy that denies all actions when
+   aws:TokenIssueTime is earlier than now (aws iam put-role-policy)
 5. Restrict the abused role's trust policy to specific, approved source ARNs
 6. Audit all API activity across every account in the chain for data access or changes
 
@@ -112,5 +120,6 @@ RELATED TECHNIQUES:
 - T1619 - Cloud Storage Object Discovery
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

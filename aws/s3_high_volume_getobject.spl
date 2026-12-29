@@ -1,4 +1,4 @@
-/*
+```
 Detection Rule: AWS S3 High-Volume GetObject Data Exfiltration
 Author: Bryan Jorge
 MITRE ATT&CK: T1530 - Data from Cloud Storage
@@ -9,24 +9,26 @@ download large volumes of objects in a short window. This rule flags
 principals exceeding download count or volume thresholds, and increases
 severity when data flows to external IP addresses. Requires S3 data
 event logging enabled in CloudTrail (not enabled by default).
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     eventSource="s3.amazonaws.com"
     eventName="GetObject"
-    errorCode=""
+    (NOT errorCode=* OR errorCode="success")
+```errorCode is absent from successful calls; the AWS add-on may fill it with "success"```
 
-| eval actor=coalesce(userIdentity.userName, userIdentity.principalId)
-| eval bucket_name=requestParameters.bucketName
-| eval object_key=requestParameters.key
-| eval bytes_out=coalesce(additionalEventData.bytesTransferredOut, 0)
+| eval actor=coalesce('userIdentity.userName', 'userIdentity.principalId')
+| eval bucket_name='requestParameters.bucketName'
+| eval object_key='requestParameters.key'
+| eval bytes_out=coalesce('additionalEventData.bytesTransferredOut', 0)
 
 | eval ip_class=case(
     match(sourceIPAddress, "^10\.|^172\.(1[6-9]|2\d|3[01])\.|^192\.168\."), "internal",
-    match(sourceIPAddress, "amazonaws\.com"),                                 "aws_service",
+    match(sourceIPAddress, "amazonaws\.com$|^AWS Internal$"),                 "aws_service",
     1==1,                                                                     "external")
 
-/* Aggregate per actor per 15-minute window */
+```Aggregate per actor per 15-minute window; event_time keeps the real time```
+| eval event_time=_time
 | bin _time span=15m
 | stats
     count                    AS get_count,
@@ -36,25 +38,27 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     values(bucket_name)      AS buckets_accessed,
     values(sourceIPAddress)  AS source_ips,
     values(ip_class)         AS ip_classes,
-    min(_time)               AS first_seen,
-    max(_time)               AS last_seen
+    min(event_time)          AS first_seen,
+    max(event_time)          AS last_seen
     by actor, _time
 
 | eval total_mb=round(total_bytes / 1048576, 2)
+| eval has_external=if(isnotnull(mvfind(ip_classes, "^external$")), 1, 0)
 
 | where get_count > 500
     OR distinct_buckets > 5
-    OR (total_mb > 1000 AND match(ip_classes, "external"))
-    OR (get_count > 100 AND match(ip_classes, "external"))
+    OR (total_mb > 1000 AND has_external=1)
+    OR (get_count > 100 AND has_external=1)
 
-/* Score based on volume, destination, and bucket spread */
-| eval risk_score=0
-| eval risk_score=if(total_mb > 5000 AND match(ip_classes,"external"),   risk_score+60, risk_score)
-| eval risk_score=if(get_count > 1000 AND match(ip_classes,"external"),  risk_score+50, risk_score)
-| eval risk_score=if(total_mb > 1000 AND match(ip_classes,"external"),   risk_score+40, risk_score)
-| eval risk_score=if(distinct_buckets > 10,                              risk_score+25, risk_score)
-| eval risk_score=if(get_count > 500,                                    risk_score+15, risk_score)
-| eval risk_score=if(match(ip_classes,"external"),                       risk_score+10, risk_score)
+```Highest matching tier only; separate factors are added after it```
+| eval risk_score=case(
+    total_mb > 5000 AND has_external=1,  60,
+    get_count > 1000 AND has_external=1, 50,
+    total_mb > 1000 AND has_external=1,  40,
+    get_count > 500,                     15,
+    1==1,                                0)
+| eval risk_score=if(distinct_buckets > 10, risk_score+25, risk_score)
+| eval risk_score=if(has_external=1,        risk_score+10, risk_score)
 
 | eval alert_title="S3 Data Exfiltration Suspected: " . actor
 | table _time, alert_title, actor, get_count, distinct_buckets,
@@ -62,20 +66,20 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
         source_ips, ip_classes, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - get_count threshold: Run in search mode for 2 weeks first; set threshold at
   mean + 2 standard deviations for your environment's baseline
 - total_mb threshold: Adjust based on typical ETL workload volumes
-- ip_class filter: Add | where match(ip_classes,"external") to alert only on
+- External filter: Add | where has_external=1 to alert only on
   external destinations (eliminates most ETL pipeline false positives)
 - Whitelist examples:
   | where NOT match(actor, "ETLRole|BackupRole|DataSync|GlueRole|SageMakerRole")
-  | where NOT match(buckets_accessed, "public-assets|static-website|open-data")
+  | where NOT match(bucket_name, "public-assets|static-website|open-data") (before the stats command)
 
 FALSE POSITIVES:
 - ETL pipelines performing bulk reads for analytics or machine learning workloads
-- Cross-region S3 replication jobs triggered by policy changes
+- "external" is any public address, including your own NAT gateways and office egress IPs
 - AWS Backup, DataSync, or third-party backup tools reading large object sets
 - Batch processing jobs (AWS Batch, Glue) reading full dataset partitions
 
@@ -93,7 +97,7 @@ INVESTIGATION QUERIES:
   | stats count by requestParameters.bucketName, requestParameters.key
 - Confirm external egress: index=aws_cloudtrail sourcetype="aws:cloudtrail"
   eventName="GetObject" userIdentity.userName=<actor>
-  | eval country=geoip(sourceIPAddress,"country") | stats count by country, sourceIPAddress
+  | iplocation sourceIPAddress | stats count by Country, sourceIPAddress
 - Post-access IAM activity: index=aws_cloudtrail sourcetype="aws:cloudtrail"
   userIdentity.userName=<actor> eventSource="iam.amazonaws.com"
   | table _time, eventName, requestParameters
@@ -120,5 +124,6 @@ RELATED TECHNIQUES:
 - T1537 - Transfer Data to Cloud Account
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

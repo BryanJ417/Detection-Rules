@@ -1,10 +1,10 @@
-/*
+```
 Detection Rule: Mimikatz Credential Dumping Detection
 Author: Bryan Jorge
-MITRE ATT&CK: T1003.001 - LSASS Memory Dump
+MITRE ATT&CK: T1003.001 - OS Credential Dumping: LSASS Memory
 Severity: Critical
 Description: Detects indicators of Mimikatz or similar credential dumping tools accessing LSASS memory
-*/
+```
 
 (index=sysmon EventCode=10 TargetImage="*\\lsass.exe" GrantedAccess IN ("0x1010", "0x1410", "0x1438", "0x143a", "0x1fffff"))
 OR
@@ -12,24 +12,26 @@ OR
 OR
 (index=sysmon EventCode=1 (Image="*\\mimikatz.exe" OR OriginalFileName="mimikatz.exe"))
 OR
-(index=windows sourcetype="WinEventLog:Security" EventCode=4656 Object_Name="*\\lsass.exe" Access_Mask IN ("0x1010", "0x1410", "0x1fffff"))
+(index=windows source="WinEventLog:Security" EventCode=4656 Object_Name="*\\lsass.exe" Access_Mask IN ("0x1010", "0x1410", "0x1fffff"))
 | eval detection_type=case(
     EventCode=10, "Process Access to LSASS",
     EventCode=1 AND match(CommandLine, "(?i)(sekurlsa|privilege::debug|lsadump)"), "Mimikatz Command Line",
-    EventCode=1 AND match(Image, "(?i)mimikatz"), "Mimikatz Binary Execution",
+    EventCode=1, "Mimikatz Binary Execution",
     EventCode=4656, "LSASS Handle Request",
     1=1, "Unknown"
 )
-| stats values(detection_type) as detection_types earliest(_time) as first_seen latest(_time) as last_seen values(Image) as process_names values(CommandLine) as commands values(User) as users by Computer
+```The process is SourceImage in Sysmon 10, Image in Sysmon 1 and Process_Name in 4656```
+| eval process=coalesce(SourceImage, Image, Process_Name), user=coalesce(SourceUser, User, mvindex(Account_Name,0))
+| stats values(detection_type) as detection_types earliest(_time) as first_seen latest(_time) as last_seen values(process) as process_names values(CommandLine) as commands values(user) as users by Computer
 | eval severity="Critical"
-| eval mitre_attack="T1003.001 - LSASS Memory Dump"
+| eval mitre_attack="T1003.001 - LSASS Memory"
 | eval duration=tostring(last_seen-first_seen, "duration")
 | table first_seen last_seen Computer users process_names detection_types commands duration severity mitre_attack
 
-/*
+```
 TUNING PARAMETERS:
 - GrantedAccess values may need adjustment based on legitimate tools
-- Can whitelist specific security tools: | where NOT (Image="C:\\Program Files\\SecurityTool\\agent.exe")
+- Can whitelist specific security tools: | where NOT (process="C:\\Program Files\\SecurityTool\\agent.exe") (add before the stats command)
 - Consider excluding specific service accounts if needed
 
 FALSE POSITIVES:
@@ -52,7 +54,7 @@ RECOMMENDED RESPONSE:
 9. Enable Credential Guard on affected systems going forward
 
 INVESTIGATION QUERIES:
-- Check for lateral movement: index=windows EventCode=4624 LogonType=3 src_ip=<compromised_host>
+- Check for lateral movement: index=windows EventCode=4624 Logon_Type=3 src_ip=<compromised_host>
 - Find other compromised systems: index=sysmon EventCode=10 TargetImage="*lsass.exe" SourceImage=<malicious_process>
 - Timeline all activity: index=* Computer=<hostname> earliest=-24h | sort _time
 
@@ -67,7 +69,7 @@ DATA SOURCES REQUIRED:
 - Sysmon (EventCode 10 - Process Access, EventCode 1 - Process Creation)
 - Windows Security Log (EventCode 4656 - Handle to Object Requested)
 - Process command line logging enabled
-- LSASS auditing configured
+- LSASS auditing configured (Audit Kernel Object, for 4656)
 
 DETECTION VARIANTS:
 This rule catches multiple Mimikatz techniques:
@@ -81,4 +83,4 @@ RELATED INDICATORS:
 - Comsvcs.dll MiniDump technique
 - Task Manager creating LSASS dump
 - PowerShell Invoke-Mimikatz usage
-*/
+```

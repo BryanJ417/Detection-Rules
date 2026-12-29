@@ -1,8 +1,8 @@
-/*
+```
 Detection Rule: AWS IAM Privilege Escalation via Policy Attachment
 Author: Bryan Jorge
 MITRE ATT&CK: T1078.004 - Valid Accounts: Cloud Accounts
-              T1098.001 - Account Manipulation: Additional Cloud Credentials
+              T1098.003 - Account Manipulation: Additional Cloud Roles
 Severity: Critical
 Description: Detects when an IAM principal attaches a high-privilege managed
 policy, writes an inline policy granting admin-equivalent access, or adds a
@@ -10,7 +10,7 @@ user to an admin group — particularly when targeting their own account. A
 principal with iam:AttachUserPolicy or iam:PutUserPolicy can silently elevate
 themselves to AdministratorAccess without creating new accounts, making this
 one of the stealthiest cloud privilege escalation paths.
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     eventName IN (
@@ -18,43 +18,55 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
         "PutUserPolicy", "PutGroupPolicy", "PutRolePolicy",
         "CreatePolicyVersion", "AddUserToGroup"
     )
-    errorCode=""
+    (NOT errorCode=* OR errorCode="success")
+```errorCode is absent from successful calls; the AWS add-on may fill it with "success"```
 
-| eval actor=coalesce(userIdentity.userName, userIdentity.principalId)
-| eval actor_arn=userIdentity.arn
+| eval actor=coalesce('userIdentity.userName', 'userIdentity.principalId')
+| eval actor_arn='userIdentity.arn'
 
 | eval target_entity=coalesce(
-    requestParameters.userName,
-    requestParameters.groupName,
-    requestParameters.roleName)
+    'requestParameters.userName',
+    'requestParameters.groupName',
+    'requestParameters.roleName')
 
 | eval policy_arn=coalesce(
-    requestParameters.policyArn,
-    requestParameters.policyName)
+    'requestParameters.policyArn',
+    'requestParameters.policyName')
 
-| eval policy_document=requestParameters.policyDocument
+```policyDocument is a JSON string. Test each statement on its own, so that a Deny
+statement or an action from another statement cannot complete the match```
+| eval policy_document='requestParameters.policyDocument'
+| eval statements=coalesce(spath(policy_document, "Statement{}"), spath(policy_document, "Statement"))
+| eval admin_statements=mvfilter(
+    match(statements, "\"Effect\"\s*:\s*\"Allow\"") AND
+    match(statements, "\"Action\"\s*:\s*(\[[^\]]*)?\"(\*|\*:\*|iam:\*)\"") AND
+    match(statements, "\"Resource\"\s*:\s*\[?\s*\"\*\""))
 
-/* Flag policies granting admin-level access */
+```Flag admin-level managed policies, admin-equivalent documents and admin groups```
 | eval is_admin_policy=if(
-    match(policy_arn, "AdministratorAccess|PowerUserAccess|IAMFullAccess") OR
-    match(policy_document, "\"Action\"\s*:\s*\"\*\"") OR
-    match(policy_document, "\"Effect\"\s*:\s*\"Allow\".*\"Resource\"\s*:\s*\"\*\""),
+    isnotnull(mvfind(policy_arn, "AdministratorAccess|PowerUserAccess|IAMFullAccess")) OR
+    isnotnull(admin_statements) OR
+    (eventName="AddUserToGroup" AND isnotnull(mvfind('requestParameters.groupName', "(?i)admin"))),
     1, 0)
 
-/* Flag self-escalation — actor targeting their own identity */
-| eval is_self_escalation=if(
-    match(actor_arn, target_entity) OR actor=target_entity, 1, 0)
+```Flag self-escalation: a user changing itself, or a role session changing its own role```
+| eval is_self_escalation=case(
+    'userIdentity.type'="IAMUser" AND 'requestParameters.userName'=mvindex(split(actor_arn, "/"), -1),    1,
+    'userIdentity.type'="AssumedRole" AND 'requestParameters.roleName'=mvindex(split(actor_arn, "/"), 1), 1,
+    1==1, 0)
 
 | where is_admin_policy=1 OR is_self_escalation=1
 
-/* Score based on escalation type and privilege level */
-| eval risk_score=0
-| eval risk_score=if(is_admin_policy=1 AND is_self_escalation=1,   risk_score+70, risk_score)
-| eval risk_score=if(is_admin_policy=1 AND is_self_escalation=0,   risk_score+50, risk_score)
-| eval risk_score=if(is_self_escalation=1 AND is_admin_policy=0,   risk_score+40, risk_score)
-| eval risk_score=if(match(policy_arn, "AdministratorAccess"),      risk_score+20, risk_score)
-| eval risk_score=if(match(policy_arn, "IAMFullAccess"),            risk_score+15, risk_score)
-| eval risk_score=if(eventName="CreatePolicyVersion",               risk_score+10, risk_score)
+```Highest matching tier only; separate factors are added after it```
+| eval risk_score=case(
+    is_admin_policy=1 AND is_self_escalation=1, 70,
+    is_admin_policy=1,                          50,
+    1==1,                                       40)
+| eval risk_score=risk_score + case(
+    match(policy_arn, "AdministratorAccess"), 20,
+    match(policy_arn, "IAMFullAccess"),       15,
+    1==1,                                     0)
+| eval risk_score=if(eventName="CreatePolicyVersion", risk_score+10, risk_score)
 
 | stats
     count                        AS event_count,
@@ -63,24 +75,27 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     values(target_entity)        AS target_entities,
     values(sourceIPAddress)      AS source_ips,
     values(awsRegion)            AS regions,
-    values(is_self_escalation)   AS self_escalation,
+    max(is_self_escalation)      AS self_escalation,
     min(_time)                   AS first_seen,
     max(_time)                   AS last_seen
     by actor, is_admin_policy, risk_score
 
+| eval _time=last_seen
 | eval alert_title="Cloud Privilege Escalation via IAM Policy: " . actor
 | table _time, alert_title, actor, escalation_actions, policies_attached,
         target_entities, self_escalation, source_ips, regions,
         event_count, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - policy_arn exclusions: Add known approved managed policies that trigger false positives
 - actor exclusions: Exclude IaC deployment roles that legitimately manage IAM
 - Whitelist examples:
   | where NOT match(actor, "TerraformRole|CloudFormationRole|DeploymentPipeline")
   | where NOT match(policy_arn, "ReadOnlyAccess|ViewOnlyAccess|SecurityAudit")
+- Admin statements: Only "*", "*:*" and "iam:*" on all resources count as admin-equivalent. Narrower
+  escalation paths (e.g. iam:PassRole with lambda:CreateFunction) are not covered.
 - Time window: Suppress during approved maintenance windows using eval time conditions
 
 FALSE POSITIVES:
@@ -104,10 +119,10 @@ INVESTIGATION QUERIES:
 - Target entity actions post-escalation: index=aws_cloudtrail sourcetype="aws:cloudtrail"
   userIdentity.userName=<target> earliest=<first_seen> | table _time, eventName, requestParameters
 - Policy document review: index=aws_cloudtrail sourcetype="aws:cloudtrail"
-  eventName="PutUserPolicy" | eval doc=requestParameters.policyDocument | table _time, actor, doc
+  eventName="PutUserPolicy" | table _time, userIdentity.arn, requestParameters.policyDocument
 
 DATA SOURCES REQUIRED:
-- AWS CloudTrail (management events, IAM data plane events)
+- AWS CloudTrail (management events; IAM events are recorded in us-east-1)
 - IAM Access Analyzer for policy content analysis
 
 HIGH-RISK INDICATORS:
@@ -123,10 +138,10 @@ PREVENTION MEASURES:
 - Use AWS IAM Access Analyzer to continuously audit overly permissive policies
 
 RELATED TECHNIQUES:
-- T1548.005 - Temporary Elevated Cloud Access
+- T1548.005 - Abuse Elevation Control Mechanism: Temporary Elevated Cloud Access
 - T1136.003 - Create Account: Cloud Account
-- T1098.003 - Account Manipulation: Additional Cloud Roles
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

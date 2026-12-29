@@ -1,19 +1,23 @@
-/*
+```
 Detection Rule: Unauthorized Administrative Account Creation
 Author: Bryan Jorge
 MITRE ATT&CK: T1136.001 - Create Account: Local Account
 Severity: High
 Description: Detects creation of new user accounts with administrative privileges, potential persistence mechanism
-*/
+```
 
-(index=windows sourcetype="WinEventLog:Security" EventCode=4720)
-| join type=inner Account_Name [search index=windows sourcetype="WinEventLog:Security" EventCode=4732 Group_Name="Administrators"]
-| eval time_to_admin=_time
-| stats earliest(_time) as creation_time latest(time_to_admin) as admin_add_time values(Subject_Account_Name) as creator values(Computer) as created_on by Account_Name
+index=windows source="WinEventLog:Security" (EventCode=4720 OR (EventCode=4732 Group_Name="Administrators"))
+```Match on Security_ID: 4732 shows "-" as the member's Account_Name when the account is local.
+In both events Security_ID value 0 is the user who acted and value 1 is the new or added account```
+| eval member_sid=mvindex(Security_ID,1)
+| eval created=if(EventCode=4720, _time, null()), added=if(EventCode=4732, _time, null())
+| eval new_name=if(EventCode=4720, mvindex(Account_Name,-1), null()), created_by=if(EventCode=4720, mvindex(Account_Name,0), null())
+| stats min(created) as creation_time min(added) as admin_add_time values(new_name) as Account_Name values(created_by) as creator values(Computer) as created_on by member_sid
+| where isnotnull(creation_time) AND admin_add_time >= creation_time
 | eval time_delta=admin_add_time-creation_time
 | eval severity=case(
     time_delta < 60, "Critical",
-    time_delta < 300, "High", 
+    time_delta < 300, "High",
     1=1, "Medium"
 )
 | eval mitre_attack="T1136.001 - Create Account: Local Account"
@@ -21,16 +25,11 @@ Description: Detects creation of new user accounts with administrative privilege
 | table creation_time Account_Name creator created_on time_delta suspicious_name severity mitre_attack
 | sort creation_time
 
-/*
-ALTERNATE DETECTION (Without Join - Better Performance):
-index=windows sourcetype="WinEventLog:Security" (EventCode=4720 OR EventCode=4732)
-| transaction Account_Name maxspan=5m
-| where EventCode=4720 AND EventCode=4732 AND Group_Name="Administrators"
-| table _time Account_Name Subject_Account_Name Computer
-
+```
 TUNING PARAMETERS:
 - time_delta < 60: Account elevated to admin within 60 seconds (very suspicious)
-- maxspan=5m: Time window to correlate account creation with admin addition
+- Search window: Both events must fall inside it. Run over 24 hours to catch slower promotions.
+- If Security_ID is a resolved name in one event and a raw SID in the other, the pair will not match
 - Whitelist known processes: | where NOT creator IN ("sccm_admin", "provisioning_service")
 
 FALSE POSITIVES:
@@ -53,8 +52,8 @@ RECOMMENDED RESPONSE:
 
 INVESTIGATION QUERIES:
 - Account activity: index=windows Account_Name=<new_account> earliest=<creation_time>
-- Creator's recent actions: index=windows Subject_Account_Name=<creator> earliest=-24h
-- Similar accounts: index=windows EventCode=4720 Subject_Account_Name=<creator>
+- Creator's recent actions: index=windows Account_Name=<creator> earliest=-24h
+- Similar accounts: index=windows EventCode=4720 Account_Name=<creator>
 - Logon history: index=windows EventCode=4624 Account_Name=<new_account>
 
 HIGH-RISK INDICATORS:
@@ -74,7 +73,7 @@ DATA SOURCES REQUIRED:
 
 DETECTION ENHANCEMENTS:
 Also monitor for:
-- Account added to Domain Admins (EventCode 4728)
+- Account added to Domain Admins (EventCode 4728) or Enterprise Admins (EventCode 4756)
 - Account added to other privileged groups (Remote Desktop Users, etc.)
 - Account creation via net user command (EventCode 4688)
 - Account enabled after being disabled (EventCode 4722)
@@ -101,4 +100,4 @@ PREVENTION MEASURES:
 - Require MFA for administrative accounts
 - Regular admin account audits
 - Principle of least privilege enforcement
-*/
+```

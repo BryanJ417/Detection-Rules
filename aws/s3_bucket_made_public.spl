@@ -1,8 +1,7 @@
-/*
+```
 Detection Rule: AWS S3 Bucket Public Exposure via Policy or ACL Change
 Author: Bryan Jorge
 MITRE ATT&CK: T1530 - Data from Cloud Storage
-              T1098 - Account Manipulation
 Severity: Critical
 Description: Detects when an S3 bucket is intentionally or accidentally exposed
 to the public via bucket policy changes granting Principal "*", ACL changes
@@ -10,37 +9,48 @@ setting public-read/write, disabling Block Public Access settings, or deletion
 of a restrictive bucket policy. Attackers may intentionally expose buckets
 containing sensitive data as a data extortion tactic or to stage exfiltration
 without using their own credentials.
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     eventSource="s3.amazonaws.com"
     eventName IN (
-        "PutBucketPolicy", "PutBucketAcl",
-        "DeleteBucketPolicy", "PutBucketPublicAccessBlock"
+        "PutBucketPolicy", "PutBucketAcl", "DeleteBucketPolicy",
+        "PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock",
+        "PutAccountPublicAccessBlock", "DeleteAccountPublicAccessBlock"
     )
-    errorCode=""
+    (NOT errorCode=* OR errorCode="success")
+```errorCode is absent from successful calls; the AWS add-on may fill it with "success"```
 
-| eval actor=coalesce(userIdentity.userName, userIdentity.principalId)
-| eval bucket_name=requestParameters.bucketName
-| eval bucket_acl=requestParameters.AccessControlPolicy.AccessControlList.Grant.Grantee.URI
-| eval policy_doc=requestParameters.bucketPolicy
-| eval public_access_cfg=requestParameters.PublicAccessBlockConfiguration
+| eval actor=coalesce('userIdentity.userName', 'userIdentity.principalId')
+| eval bucket_name=coalesce('requestParameters.bucketName', "account-level setting")
 
-/* Detect specific public exposure conditions */
-| eval public_acl=if(
-    match(bucket_acl, "AllUsers|AuthenticatedUsers"), 1, 0)
+```An ACL can arrive as a grant list (one or several grants) or as a canned ACL header```
+| eval bucket_acl=mvappend(
+    'requestParameters.AccessControlPolicy.AccessControlList.Grant{}.Grantee.URI',
+    'requestParameters.AccessControlPolicy.AccessControlList.Grant.Grantee.URI',
+    'requestParameters.x-amz-acl{}',
+    'requestParameters.x-amz-acl')
 
-| eval public_policy=if(
-    match(policy_doc, "\"Principal\"\s*:\s*\"\*\"") OR
-    match(policy_doc, "\"Principal\"\s*:\s*\{\"AWS\"\s*:\s*\"\*\"\}"),
-    1, 0)
+```Read whole policy statements from the raw event, so Effect and Principal are tested together.
+A Deny statement with Principal "*" (for example, TLS-only policies) is not exposure```
+| eval statements=coalesce(
+    spath(_raw, "requestParameters.bucketPolicy.Statement{}"),
+    spath(_raw, "requestParameters.bucketPolicy.Statement"))
+| eval public_statements=mvfilter(
+    match(statements, "\"Effect\"\s*:\s*\"Allow\"") AND
+    match(statements, "\"Principal\"\s*:\s*(\"\*\"|\{\s*\"AWS\"\s*:\s*\[?\s*\"\*\")"))
 
+```Detect specific public exposure conditions```
+| eval acl_all_users=if(isnotnull(mvfind(bucket_acl, "/AllUsers$|^public-read")), 1, 0)
+| eval public_acl=if(acl_all_users=1 OR isnotnull(mvfind(bucket_acl, "/AuthenticatedUsers$|^authenticated-read$")), 1, 0)
+| eval public_policy=if(isnotnull(public_statements), 1, 0)
 | eval block_public_disabled=if(
-    eventName="PutBucketPublicAccessBlock" AND (
-        match(public_access_cfg, "\"BlockPublicAcls\"\s*:\s*false") OR
-        match(public_access_cfg, "\"BlockPublicPolicy\"\s*:\s*false")),
+    match(eventName, "^Delete(Bucket|Account)PublicAccessBlock$") OR
+    isnotnull(mvfind('requestParameters.PublicAccessBlockConfiguration.BlockPublicAcls', "(?i)^false$")) OR
+    isnotnull(mvfind('requestParameters.PublicAccessBlockConfiguration.IgnorePublicAcls', "(?i)^false$")) OR
+    isnotnull(mvfind('requestParameters.PublicAccessBlockConfiguration.BlockPublicPolicy', "(?i)^false$")) OR
+    isnotnull(mvfind('requestParameters.PublicAccessBlockConfiguration.RestrictPublicBuckets', "(?i)^false$")),
     1, 0)
-
 | eval policy_deleted=if(eventName="DeleteBucketPolicy", 1, 0)
 
 | where public_acl=1 OR public_policy=1 OR block_public_disabled=1 OR policy_deleted=1
@@ -51,13 +61,14 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     block_public_disabled=1, "Block Public Access Disabled",
     policy_deleted=1,        "Bucket Policy Deleted")
 
-/* Score based on exposure type and whether write access is granted */
-| eval risk_score=0
-| eval risk_score=if(public_policy=1 AND match(policy_doc,"s3:PutObject"), risk_score+70, risk_score)
-| eval risk_score=if(public_acl=1 AND match(bucket_acl,"AllUsers"),        risk_score+60, risk_score)
-| eval risk_score=if(public_policy=1,                                      risk_score+50, risk_score)
-| eval risk_score=if(block_public_disabled=1,                              risk_score+40, risk_score)
-| eval risk_score=if(policy_deleted=1,                                     risk_score+35, risk_score)
+```Highest matching tier only: public write, then public read, then weakened protection```
+| eval risk_score=case(
+    isnotnull(mvfind(public_statements, "\"Action\"\s*:\s*(\[[^\]]*)?\"(s3:PutObject|s3:Put\*|s3:\*|\*)\"")), 70,
+    acl_all_users=1,         60,
+    public_policy=1,         50,
+    public_acl=1,            50,
+    block_public_disabled=1, 40,
+    1==1,                    35)
 
 | stats
     count                    AS event_count,
@@ -69,24 +80,27 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     max(_time)               AS last_seen
     by actor, risk_score
 
+| eval _time=last_seen
 | eval alert_title="S3 Bucket Public Exposure: " . actor
 | table _time, alert_title, actor, exposure_types, buckets_exposed,
         source_ips, regions, event_count, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - Known public buckets: Maintain an exclusion list for intentionally public assets
 - Dev account suppression: Scope the rule to production account IDs only
 - policy_deleted severity: Reduce risk weight for policy deletions in sandbox accounts
 - Whitelist examples:
   | where NOT match(bucket_name, "public-assets|static-web|cdn-|open-data")
-  | where NOT match(userIdentity.accountId, "<dev-account-id>|<sandbox-account-id>")
+  | where NOT 'userIdentity.accountId' IN ("<dev-account-id>", "<sandbox-account-id>")
+  (add these before the stats command)
 
 FALSE POSITIVES:
 - Intentionally public S3 static website buckets (CloudFront origins, direct hosting)
 - Open-source distribution buckets or public artifact repositories
 - Development and sandbox accounts with intentionally relaxed policies
+- Allow statements with Principal "*" that a Condition limits to a VPC endpoint or organization
 - AWS CloudFormation deploying public bucket configurations as defined in templates
 
 RECOMMENDED RESPONSE:
@@ -99,8 +113,7 @@ RECOMMENDED RESPONSE:
 6. Initiate data breach assessment if PII, PHI, or regulated data was exposed
 
 INVESTIGATION QUERIES:
-- Current bucket policy: | makeresults | eval cmd="aws s3api get-bucket-policy
-  --bucket <bucket_name>" (run via Lambda or Systems Manager for real-time check)
+- Current exposure (AWS CLI): aws s3api get-bucket-policy-status --bucket <bucket_name>
 - Public access after policy change: index=aws_s3_access bucket=<bucket_name>
   httpStatus=200 requester="-" earliest=<first_seen> | stats count by key, remoteip
 - Actor activity before exposure: index=aws_cloudtrail sourcetype="aws:cloudtrail"
@@ -119,7 +132,8 @@ HIGH-RISK INDICATORS:
 
 PREVENTION MEASURES:
 - Enable S3 Block Public Access at the AWS Organization and account level by default
-- Apply SCP: Deny s3:PutBucketPolicy if policy grants Principal "*"
+- Apply SCP: Deny s3:PutBucketPublicAccessBlock and s3:PutAccountPublicAccessBlock outside an
+  approved role, so Block Public Access cannot be switched off
 - Enable AWS Config rules: s3-bucket-public-read-prohibited, s3-bucket-public-write-prohibited
 - Set up Amazon Macie to classify and monitor sensitive data in S3
 
@@ -129,5 +143,6 @@ RELATED TECHNIQUES:
 - T1078.004 - Valid Accounts: Cloud Accounts
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

@@ -1,38 +1,35 @@
-/*
+```
 Detection Rule: AWS EC2 Resource Hijacking for Cryptomining
 Author: Bryan Jorge
-MITRE ATT&CK: T1496 - Resource Hijacking
+MITRE ATT&CK: T1496.001 - Resource Hijacking: Compute Hijacking
 Severity: High
 Description: Detects the launch of EC2 instances using GPU-optimized or
-compute-intensive instance types commonly used for cryptomining (p3, p4,
-g4, g5 families), or mass instance launches by a single principal across
+compute-intensive instance types commonly used for cryptomining (p and
+g families), or mass instance launches by a single principal across
 multiple regions within a short window. Resource hijacking is one of the
 most financially damaging outcomes of AWS credential theft — attackers
 can accumulate thousands of dollars in charges within hours.
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     eventSource="ec2.amazonaws.com"
     eventName="RunInstances"
-    errorCode=""
+    (NOT errorCode=* OR errorCode="success")
+```errorCode is absent from successful calls; the AWS add-on may fill it with "success"```
 
-| eval actor=coalesce(userIdentity.userName, userIdentity.principalId)
-| eval instance_type=requestParameters.instanceType
-| eval instance_count=coalesce(requestParameters.maxCount, 1)
-| eval ami_id=requestParameters.imageId
-| eval key_pair=requestParameters.keyName
+| eval actor=coalesce('userIdentity.userName', 'userIdentity.principalId')
+```The response is preferred: a launch template can leave the request fields empty```
+| eval instance_type=coalesce(mvindex('responseElements.instancesSet.items{}.instanceType',0), 'requestParameters.instanceType')
+| eval instance_count=coalesce(mvcount('responseElements.instancesSet.items{}.instanceId'), tonumber(mvindex('requestParameters.instancesSet.items{}.maxCount',0)), 1)
+| eval ami_id=coalesce(mvindex('responseElements.instancesSet.items{}.imageId',0), mvindex('requestParameters.instancesSet.items{}.imageId',0))
 
-/* Classify instance families by mining potential */
-| eval is_gpu_instance=if(
-    match(instance_type, "^p2|^p3|^p4|^g3|^g4|^g5|^gr6"), 1, 0)
+```Classify instance families by mining potential```
+| eval is_gpu_instance=if(match(instance_type, "^(p[2-9]|g[3-9]|gr6)"), 1, 0)
+| eval is_compute_heavy=if(match(instance_type, "^(c5n|c6in|hpc|x2|u-)"), 1, 0)
+| eval is_mining_candidate=if(is_gpu_instance=1 OR is_compute_heavy=1, 1, 0)
 
-| eval is_compute_heavy=if(
-    match(instance_type, "^c5n|^c6in|^hpc|^x2|^u-"), 1, 0)
-
-| eval is_mining_candidate=if(
-    is_gpu_instance=1 OR is_compute_heavy=1, 1, 0)
-
-/* Aggregate over 1-hour windows per actor */
+```Aggregate over 1-hour windows per actor; event_time keeps the real time```
+| eval event_time=_time
 | bin _time span=1h
 | stats
     sum(instance_count)      AS total_instances,
@@ -43,22 +40,22 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     values(ami_id)           AS amis_used,
     values(sourceIPAddress)  AS source_ips,
     max(is_mining_candidate) AS mining_type_detected,
-    min(_time)               AS first_seen,
-    max(_time)               AS last_seen
+    min(event_time)          AS first_seen,
+    max(event_time)          AS last_seen
     by actor, _time
 
 | where mining_type_detected=1
     OR total_instances >= 10
     OR (distinct_regions >= 3 AND total_instances >= 5)
 
-/* Score based on instance type, volume, and geographic spread */
-| eval risk_score=0
-| eval risk_score=if(mining_type_detected=1 AND distinct_regions >= 3, risk_score+65, risk_score)
-| eval risk_score=if(mining_type_detected=1 AND total_instances >= 5,  risk_score+50, risk_score)
-| eval risk_score=if(total_instances >= 20 AND distinct_regions >= 2,  risk_score+55, risk_score)
-| eval risk_score=if(mining_type_detected=1,                           risk_score+35, risk_score)
-| eval risk_score=if(total_instances >= 10,                            risk_score+25, risk_score)
-| eval risk_score=if(distinct_regions >= 3,                            risk_score+15, risk_score)
+```Highest matching tier only```
+| eval risk_score=case(
+    mining_type_detected=1 AND distinct_regions >= 3, 65,
+    total_instances >= 20 AND distinct_regions >= 2,  55,
+    mining_type_detected=1 AND total_instances >= 5,  50,
+    mining_type_detected=1,                           35,
+    total_instances >= 10,                            25,
+    1==1,                                             15)
 
 | eval alert_title="EC2 Resource Hijacking / Cryptomining Suspected: " . actor
 | table _time, alert_title, actor, total_instances, launch_events,
@@ -66,7 +63,7 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
         source_ips, mining_type_detected, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - total_instances threshold: Raise to 20 in environments with active autoscaling
 - distinct_regions threshold: Raise if your org legitimately deploys to 3+ regions
@@ -74,7 +71,6 @@ TUNING PARAMETERS:
   confirmed GPU/compute types only and eliminate volume-based false positives
 - Whitelist examples:
   | where NOT match(actor, "SageMakerRole|MLTrainingRole|HPCRole|RenderFarm")
-  | where NOT match(instance_types, "^t|^m|^r")
 
 FALSE POSITIVES:
 - ML/AI workloads legitimately using GPU instances for SageMaker training jobs
@@ -93,7 +89,7 @@ RECOMMENDED RESPONSE:
 INVESTIGATION QUERIES:
 - All instances launched by actor: index=aws_cloudtrail sourcetype="aws:cloudtrail"
   eventName="RunInstances" userIdentity.userName=<actor> earliest=-24h
-  | table _time, requestParameters.instanceType, requestParameters.maxCount, awsRegion
+  | table _time, requestParameters.instanceType, responseElements.instancesSet.items{}.instanceId, awsRegion
 - Running process check (via Systems Manager): requires SSM Agent on instance
   aws ssm send-command --document-name AWS-RunShellScript --parameters
   '{"commands":["ps aux | grep -E \"xmrig|cgminer|ethminer|monero\""]}' --instance-ids <id>
@@ -121,5 +117,6 @@ RELATED TECHNIQUES:
 - T1059 - Command and Scripting Interpreter (via user data scripts)
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

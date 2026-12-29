@@ -1,67 +1,70 @@
-/*
-Detection Rule: Azure Entra ID Impossible Travel Login
+```
+Detection Rule: Microsoft Entra ID Impossible Travel Login
 Author: Bryan Jorge
 MITRE ATT&CK: T1078.004 - Valid Accounts: Cloud Accounts
 Severity: High
 Description: Detects when a user account authenticates from two geographically
 distant locations within a time window that makes physical travel impossible
-(default: >500km apart within 60 minutes). This indicates either credential
-theft with concurrent use, or use of anonymizing proxies and VPNs to mask
-the attacker's true origin. Uses the Haversine formula to calculate
+(default: >500km apart within 60 minutes). This can indicate credential
+theft with concurrent use, or an attacker behind a proxy. Corporate and personal
+VPNs look the same. Uses the Haversine formula to calculate
 great-circle distance between consecutive sign-in geolocations.
-*/
+```
 
-index=azure_aad sourcetype="azure:aad:signin"
+index=azure_aad sourcetype="azure:monitor:aad" category="SignInLogs"
     resultType=0
 
-| eval user=properties.userPrincipalName
-| eval ip=properties.ipAddress
-| eval country=spath(properties.location, "countryOrRegion")
-| eval city=spath(properties.location, "city")
-| eval lat=spath(properties.location, "geoCoordinates.latitude")
-| eval lon=spath(properties.location, "geoCoordinates.longitude")
-| eval app=properties.appDisplayName
-| eval client_app=properties.clientAppUsed
-| eval mfa_method=spath(properties.authenticationDetails{0}, "authenticationMethod")
-| eval conditional_access=properties.conditionalAccessStatus
+| eval user=lower('properties.userPrincipalName')
+| eval ip='properties.ipAddress'
+| eval country='properties.location.countryOrRegion'
+| eval city='properties.location.city'
+| eval lat=tonumber('properties.location.geoCoordinates.latitude')
+| eval lon=tonumber('properties.location.geoCoordinates.longitude')
+| eval app='properties.appDisplayName'
+| eval client_app='properties.clientAppUsed'
+| eval mfa_method=mvjoin(mvdedup('properties.authenticationDetails{}.authenticationMethod'), ", ")
+| eval auth_requirement='properties.authenticationRequirement'
+| eval conditional_access='properties.conditionalAccessStatus'
+| where isnotnull(lat) AND isnotnull(lon)
 
-/* Sort events per user by time to compare sequential logins */
-| sort user, _time
-| streamstats window=2 current=true
-    values(ip)    AS login_ips,
-    values(lat)   AS latitudes,
-    values(lon)   AS longitudes,
-    values(city)  AS cities,
-    values(country) AS countries,
-    min(_time) AS login_1_time,
-    max(_time) AS login_2_time
+```Compare each sign-in with the same user's previous one.
+sort 0 lifts the default 10,000-row limit; global=f keeps a separate window per user```
+| sort 0 user, _time
+| streamstats current=f window=1 global=f
+    last(_time)   AS prev_time,
+    last(ip)      AS prev_ip,
+    last(lat)     AS prev_lat,
+    last(lon)     AS prev_lon,
+    last(city)    AS prev_city,
+    last(country) AS prev_country
     by user
 
-| eval time_delta_min=round((login_2_time - login_1_time) / 60, 2)
-| where mvcount(split(latitudes, ";"))=2 AND time_delta_min < 60 AND time_delta_min > 0
+| eval time_delta_sec=_time - prev_time
+| eval time_delta_min=round(time_delta_sec / 60, 2)
+| where isnotnull(prev_time) AND time_delta_sec < 3600 AND ip!=prev_ip
 
-/* Haversine great-circle distance calculation */
-| eval lat1=tonumber(mvindex(split(latitudes,";"),0))
-| eval lat2=tonumber(mvindex(split(latitudes,";"),1))
-| eval lon1=tonumber(mvindex(split(longitudes,";"),0))
-| eval lon2=tonumber(mvindex(split(longitudes,";"),1))
-| eval R=6371
-| eval dlat=(lat2-lat1)*0.017453293
-| eval dlon=(lon2-lon1)*0.017453293
-| eval a=pow(sin(dlat/2),2) + cos(lat1*0.017453293)*cos(lat2*0.017453293)*pow(sin(dlon/2),2)
-| eval distance_km=round(R*2*asin(sqrt(a)),0)
+```Haversine great-circle distance (Earth radius 6371 km)```
+| eval dlat=(lat-prev_lat)*pi()/180
+| eval dlon=(lon-prev_lon)*pi()/180
+| eval a=pow(sin(dlat/2),2) + cos(prev_lat*pi()/180)*cos(lat*pi()/180)*pow(sin(dlon/2),2)
+| eval distance_km=round(2*6371*asin(min(1, sqrt(a))),0)
 
 | where distance_km > 500
 
-| eval speed_kmh=round(distance_km / (time_delta_min / 60), 0)
+```Treat gaps under one second as one second, to avoid dividing by zero```
+| eval speed_kmh=round(distance_km / (max(time_delta_sec, 1) / 3600), 0)
 
-/* Score based on distance, speed, and authentication context */
-| eval risk_score=0
-| eval risk_score=if(distance_km > 5000 AND time_delta_min < 30,    risk_score+60, risk_score)
-| eval risk_score=if(distance_km > 2000 AND time_delta_min < 30,    risk_score+45, risk_score)
-| eval risk_score=if(distance_km > 1000,                            risk_score+30, risk_score)
-| eval risk_score=if(distance_km > 500,                             risk_score+15, risk_score)
-| eval risk_score=if(mfa_method="Password",                         risk_score+15, risk_score)
+| eval login_ips=mvappend(prev_ip, ip)
+| eval cities=mvappend(prev_city, city)
+| eval countries=mvappend(prev_country, country)
+
+```Highest matching distance tier only; authentication factors are added after it```
+| eval risk_score=case(
+    distance_km > 5000 AND time_delta_min < 30, 60,
+    distance_km > 2000 AND time_delta_min < 30, 45,
+    distance_km > 1000,                         30,
+    1==1,                                       15)
+| eval risk_score=if(auth_requirement="singleFactorAuthentication", risk_score+15, risk_score)
 | eval risk_score=if(conditional_access="notApplied",               risk_score+10, risk_score)
 
 | eval alert_title="Impossible Travel Detected: " . user
@@ -70,14 +73,16 @@ index=azure_aad sourcetype="azure:aad:signin"
         client_app, mfa_method, conditional_access, risk_score
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - distance_km threshold: Raise to 1000km in organizations with heavy VPN use
   where VPN exit nodes span multiple countries
-- time_delta_min window: Widen to 120 to catch slower-moving attacker patterns
-- mfa_method filter: Add | where mfa_method="Password" to focus on non-MFA sessions
+- time_delta_sec window: Raise 3600 to 7200 to catch slower-moving attacker patterns
+- Single-factor filter: Add | where auth_requirement="singleFactorAuthentication" to focus on non-MFA
+  sessions. mfa_method lists every step, and "Password" is normally one of them even with MFA
+- Search window: Overlap scheduled runs by an hour, so a pair is not split between two runs
 - Whitelist examples:
-  | where NOT match(login_ips, "^<vpn-gateway-ip1>|^<vpn-gateway-ip2>")
+  | where NOT ip IN ("<vpn-gateway-ip1>", "<vpn-gateway-ip2>") (before the sort 0 command)
   | where NOT match(user, "svc-|automation@|sync@")
 
 FALSE POSITIVES:
@@ -88,35 +93,37 @@ FALSE POSITIVES:
 
 RECOMMENDED RESPONSE:
 1. Contact the user immediately to verify whether they are traveling or using a VPN
-2. Check Azure Identity Protection for correlated risky sign-in events on the same UPN
+2. Check Entra ID Protection for correlated risky sign-in events on the same UPN
 3. Identify which applications were accessed from each location
-4. If unconfirmed: revoke all refresh tokens using Revoke-AzureADUserAllRefreshToken
+4. If unconfirmed: revoke all refresh tokens using Revoke-MgUserSignInSession -UserId <user>
+   (Microsoft Graph PowerShell; the AzureAD module is retired)
 5. Require the user to re-register MFA if the second factor may be compromised
 6. Audit Exchange inbox rules and SharePoint permissions set during the anomalous session
 
 INVESTIGATION QUERIES:
-- Full sign-in history: index=azure_aad sourcetype="azure:aad:signin"
+- Full sign-in history: index=azure_aad sourcetype="azure:monitor:aad" category="SignInLogs"
   properties.userPrincipalName=<user> earliest=-24h
   | table _time, properties.ipAddress, properties.location.countryOrRegion,
-    properties.appDisplayName, resultType, properties.authenticationDetails{0}.authenticationMethod
-- Inbox rules created: index=o365 Operation="New-InboxRule" UserId=<user> earliest=<first_seen>
+    properties.appDisplayName, resultType, properties.authenticationDetails{}.authenticationMethod
+- Inbox rules created: index=o365 Operation="New-InboxRule" UserId=<user> earliest=-24h
   | table _time, Parameters
-- OAuth consents granted: index=azure_aad sourcetype="azure:aad:audit"
+- OAuth consents granted: index=azure_aad sourcetype="azure:monitor:aad" category="AuditLogs"
   operationName="Consent to application" properties.initiatedBy.user.userPrincipalName=<user>
 
 DATA SOURCES REQUIRED:
-- Azure Entra ID Sign-In Logs (streamed via Diagnostic Settings to Event Hub → Splunk)
-- Splunk Add-on for Microsoft Cloud Services configured for azure:aad:signin sourcetype
+- Microsoft Entra ID Sign-In Logs (streamed via Diagnostic Settings to Event Hub → Splunk)
+- Splunk Add-on for Microsoft Cloud Services, Event Hub input with sourcetype azure:monitor:aad.
+  Add-ons that poll the Graph API use different field names (no properties. prefix)
 
 HIGH-RISK INDICATORS:
 - Source IP resolves to a known proxy, VPN provider, or Tor exit node
-- MFA method is Password only (no second factor, or legacy authentication)
+- Sign-in needed a single factor only, or used legacy authentication
 - Conditional Access policy was bypassed or not applied
 - Applications accessed include Exchange, SharePoint, Teams, or Azure portal
 
 PREVENTION MEASURES:
 - Deploy Conditional Access Named Locations policy to restrict access to trusted countries
-- Enable Entra ID Identity Protection sign-in risk policy requiring MFA on risky logins
+- Enable Entra ID Protection sign-in risk policy requiring MFA on risky logins
 - Block legacy authentication protocols that bypass Conditional Access via policy
 - Enforce FIDO2 or Certificate-Based Authentication for privileged accounts
 
@@ -126,5 +133,6 @@ RELATED TECHNIQUES:
 - T1110.003 - Brute Force: Password Spraying
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

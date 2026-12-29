@@ -1,12 +1,15 @@
-/*
+```
 Detection Rule: Brute Force Authentication Attack
 Author: Bryan Jorge
 MITRE ATT&CK: T1110 - Brute Force
 Severity: High
 Description: Detects multiple failed login attempts from a single source IP within a short timeframe, indicating potential brute force attack
-*/
+```
 
-index=windows sourcetype="WinEventLog:Security" EventCode=4625
+index=windows source="WinEventLog:Security" EventCode=4625
+| eval Account_Name=mvindex(Account_Name,-1) ```4625 lists two Account_Name values: the subject, then the account that failed to log on```
+| eval src_ip=coalesce(src_ip, Source_Network_Address)
+| where src_ip!="-" ```local failures carry no source address```
 | bin _time span=5m
 | stats count dc(Account_Name) as unique_accounts values(Account_Name) as attempted_accounts by _time src_ip Computer
 | where count > 10
@@ -15,7 +18,7 @@ index=windows sourcetype="WinEventLog:Security" EventCode=4625
 | table _time src_ip Computer count unique_accounts attempted_accounts severity mitre_attack
 | sort - count
 
-/*
+```
 TUNING PARAMETERS:
 - span=5m: Adjust time window based on environment (5-15 minutes typical)
 - count > 10: Adjust threshold based on baseline (10-25 failures typical)
@@ -42,6 +45,5 @@ INVESTIGATION QUERIES:
 
 DATA SOURCES REQUIRED:
 - Windows Security Event Log (EventCode 4625 - Failed Logon)
-- Source IP mapping enabled
-- Account name parsing configured
-*/
+- Splunk Add-on for Microsoft Windows (extracts Account_Name, Source_Network_Address, src_ip)
+```

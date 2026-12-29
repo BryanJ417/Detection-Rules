@@ -1,4 +1,4 @@
-/*
+```
 Detection Rule: Azure Blob Storage Anomalous Download Activity
 Author: Bryan Jorge
 MITRE ATT&CK: T1530 - Data from Cloud Storage
@@ -9,33 +9,38 @@ command-line tooling, SAS token authenticated bulk reads, and anonymous
 access to storage containers. Blob storage frequently contains sensitive
 business data, application backups, and credentials — making it a high-value
 exfiltration target when Azure credentials are compromised.
-*/
+```
 
 index=azure_storage sourcetype="azure:storage:blob"
     operationName IN ("GetBlob", "GetBlobProperties", "ListBlobs", "GetContainerProperties")
-    statusCode=200
+    statusCode IN (200, 206)
+```206 is a ranged read, which is how AzCopy and the SDKs download large blobs```
 
-| eval actor=coalesce(properties.callerIpAddress, identity.requester.objectId)
-| eval account_name=resourceId
-| eval container_name=properties.containerName
-| eval blob_name=properties.blobName
-| eval bytes_read=coalesce(properties.contentLengthHeader, 0)
-| eval auth_type=properties.authenticationType
-| eval user_agent=properties.userAgentHeader
+```callerIpAddress is logged as address:port```
+| eval actor=coalesce(replace(callerIpAddress, ":\d+$", ""), 'identity.requester.objectId')
+| eval account_name=coalesce('properties.accountName', mvindex(split(resourceId, "/"), 8))
+```objectKey is /account/container/blob```
+| eval object_key=coalesce('properties.objectKey', 'identity.properties.objectKey')
+| eval container_name=mvindex(split(object_key, "/"), 2)
+| eval blob_name=if(operationName="GetBlob", object_key, null())
+| eval bytes_read=if(operationName="GetBlob", coalesce('properties.responseBodySize', 0), 0)
+| eval auth_type='identity.type'
+| eval user_agent='properties.userAgentHeader'
 
-/* Classify the requesting client tool type */
+```Classify the requesting client tool type```
 | eval requester_type=case(
-    match(user_agent, "azcopy|AzCopy"),                    "AzCopy",
-    match(user_agent, "python-azure|azure-storage-python"), "Python SDK",
-    match(user_agent, "curl|wget"),                         "Command Line",
-    match(auth_type, "Anonymous"),                          "Anonymous",
-    match(auth_type, "SAS"),                                "SAS Token",
-    1==1,                                                   "Azure SDK")
+    match(user_agent, "(?i)azcopy"),                                   "AzCopy",
+    match(user_agent, "(?i)azsdk-python|python-azure|azure-storage-python"), "Python SDK",
+    match(user_agent, "(?i)curl|wget"),                                "Command Line",
+    match(auth_type, "(?i)anonymous"),                                 "Anonymous",
+    match(auth_type, "(?i)sas"),                                       "SAS Token",
+    1==1,                                                              "Azure SDK")
 
-/* Aggregate per storage account per 15-minute window */
+```Aggregate per storage account per 15-minute window; event_time keeps the real time```
+| eval event_time=_time
 | bin _time span=15m
 | stats
-    count                       AS blob_reads,
+    count(eval(operationName="GetBlob")) AS blob_reads,
     dc(container_name)          AS distinct_containers,
     dc(blob_name)               AS distinct_blobs,
     sum(bytes_read)             AS total_bytes,
@@ -44,26 +49,30 @@ index=azure_storage sourcetype="azure:storage:blob"
     values(user_agent)          AS agents,
     values(auth_type)           AS auth_methods,
     values(actor)               AS actor_ips,
-    min(_time)                  AS first_seen,
-    max(_time)                  AS last_seen
+    min(event_time)             AS first_seen,
+    max(event_time)             AS last_seen
     by account_name, _time
 
 | eval total_mb=round(total_bytes / 1048576, 2)
+| eval is_anonymous=if(isnotnull(mvfind(auth_methods, "(?i)anonymous")), 1, 0)
+| eval is_azcopy=if(isnotnull(mvfind(requester_types, "^AzCopy$")), 1, 0)
+| eval is_command_line=if(isnotnull(mvfind(requester_types, "^Command Line$")), 1, 0)
 
 | where blob_reads > 200
     OR distinct_containers > 5
     OR total_mb > 500
-    OR match(requester_types, "Anonymous|Command Line")
+    OR is_anonymous=1
+    OR is_command_line=1
 
-/* Score based on volume, tool type, and auth method */
-| eval risk_score=0
-| eval risk_score=if(match(auth_methods,"Anonymous") AND total_mb > 100,     risk_score+65, risk_score)
-| eval risk_score=if(match(requester_types,"AzCopy") AND total_mb > 500,     risk_score+55, risk_score)
-| eval risk_score=if(match(requester_types,"Command Line") AND blob_reads>100, risk_score+50, risk_score)
-| eval risk_score=if(blob_reads > 1000 AND distinct_containers > 5,          risk_score+45, risk_score)
-| eval risk_score=if(match(auth_methods,"Anonymous"),                        risk_score+30, risk_score)
-| eval risk_score=if(total_mb > 500,                                         risk_score+20, risk_score)
-| eval risk_score=if(blob_reads > 200,                                       risk_score+10, risk_score)
+```Highest matching tier only```
+| eval risk_score=case(
+    is_anonymous=1 AND total_mb > 100,              65,
+    is_azcopy=1 AND total_mb > 500,                 55,
+    is_command_line=1 AND blob_reads > 100,         50,
+    blob_reads > 1000 AND distinct_containers > 5,  45,
+    is_anonymous=1,                                 30,
+    total_mb > 500,                                 20,
+    1==1,                                           10)
 
 | eval alert_title="Azure Blob Storage Exfiltration Suspected: " . account_name
 | table _time, alert_title, account_name, blob_reads, distinct_containers,
@@ -72,14 +81,14 @@ index=azure_storage sourcetype="azure:storage:blob"
         risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
 - blob_reads threshold: Establish baseline per storage account over 30 days;
   set threshold at mean + 2 standard deviations per account
 - total_mb threshold: Adjust based on largest legitimate ETL workload in environment
 - Whitelist examples:
   | where NOT match(account_name, "backupsa|datasync|etlpipeline|azbackup")
-  | where NOT match(requester_types, "Azure SDK")
+  | where is_anonymous=0 (for accounts that are public on purpose)
   | where account_name!="<known-media-streaming-storage-account>"
 
 FALSE POSITIVES:
@@ -98,17 +107,17 @@ RECOMMENDED RESPONSE:
 
 INVESTIGATION QUERIES:
 - All blobs accessed by actor: index=azure_storage sourcetype="azure:storage:blob"
-  properties.callerIpAddress=<actor_ip> earliest=<first_seen> latest=<last_seen>
-  | stats count by properties.containerName, properties.blobName
+  callerIpAddress=<actor_ip>:* earliest=<first_seen> latest=<last_seen>
+  | stats count by properties.objectKey
 - Anonymous access check: index=azure_storage sourcetype="azure:storage:blob"
-  properties.authenticationType="Anonymous" account_name=<account_name>
-  | table _time, properties.containerName, properties.blobName, properties.callerIpAddress
-- Current public access status: index=azure_activity
-  operationName="Microsoft.Storage/storageAccounts/read"
-  resourceId=<account_name> | table _time, properties.responseBody
+  identity.type="Anonymous" properties.accountName=<account_name>
+  | table _time, properties.objectKey, callerIpAddress
+- Current public access status (Azure CLI): az storage account show --name <account_name>
+  --query allowBlobPublicAccess
 
 DATA SOURCES REQUIRED:
-- Azure Storage Diagnostic Logs (enabled per-storage-account under Diagnostic Settings)
+- Azure Storage resource logs (enabled per-storage-account under Diagnostic Settings)
+- "azure:storage:blob" is a placeholder sourcetype. Set it to the one your Event Hub input assigns
 - Must stream StorageRead logs via Event Hub or Azure Monitor to Splunk
 - This logging is NOT enabled by default on storage accounts
 
@@ -121,7 +130,7 @@ HIGH-RISK INDICATORS:
 PREVENTION MEASURES:
 - Enforce private endpoints for all storage accounts containing sensitive data
 - Apply Azure Policy to deny public blob access at the subscription level
-- Disable shared key access and require Azure AD authentication for all storage
+- Disable shared key access and require Microsoft Entra authentication for all storage
 - Enable Microsoft Defender for Storage for real-time anomaly alerting
 
 RELATED TECHNIQUES:
@@ -130,5 +139,6 @@ RELATED TECHNIQUES:
 - T1078.004 - Valid Accounts: Cloud Accounts
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```
