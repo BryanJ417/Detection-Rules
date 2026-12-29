@@ -149,7 +149,7 @@ Start from [`templates/detection_rule_template.md`](templates/detection_rule_tem
 
 ## License
 
-MIT License — Free to use and modify for security operations
+MIT License. See [LICENSE](LICENSE).
 
 ## Contact
 
