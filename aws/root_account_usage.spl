@@ -1,4 +1,4 @@
-/*
+```
 Detection Rule: AWS Root Account Console or API Usage
 Author: Bryan Jorge
 MITRE ATT&CK: T1078.004 - Valid Accounts: Cloud Accounts
@@ -8,29 +8,34 @@ programmatic API calls. Root account usage should be near-zero in a
 well-managed AWS environment. Any activity — even a single event — warrants
 immediate investigation. AWS best practice mandates root is used only for
 initial setup and specific billing tasks that cannot be delegated.
-*/
+```
 
 index=aws_cloudtrail sourcetype="aws:cloudtrail"
     userIdentity.type="Root"
+    NOT userIdentity.invokedBy=*
+    NOT eventType="AwsServiceEvent"
+```The two NOT terms drop actions that AWS services perform on the account's behalf```
 
 | eval event_type=case(
     eventName="ConsoleLogin",                      "Console Login",
     eventSource="signin.amazonaws.com",            "Sign-In Event",
     1==1,                                          "API Call")
 
-| eval mfa_used=coalesce(additionalEventData.MFAUsed, "No")
+```Console logins report MFA in additionalEventData, API calls in the session context```
+| eval mfa_used=case(
+    isnotnull('additionalEventData.MFAUsed'),                             'additionalEventData.MFAUsed',
+    'userIdentity.sessionContext.attributes.mfaAuthenticated'="true",     "Yes",
+    1==1,                                                                 "No")
 
-/* Score based on action sensitivity and MFA posture */
-| eval risk_score=0
-| eval risk_score=if(event_type="Console Login" AND mfa_used="No",  risk_score+60, risk_score)
-| eval risk_score=if(event_type="Console Login" AND mfa_used="Yes", risk_score+40, risk_score)
+```Score based on action sensitivity and MFA posture```
+| eval risk_score=case(
+    event_type="Console Login" AND mfa_used="Yes", 40,
+    event_type="Console Login",                    60,
+    1==1,                                          10)
 | eval risk_score=if(match(eventName,
     "CreateUser|DeleteUser|AttachUserPolicy|CreateAccessKey"),       risk_score+30, risk_score)
 | eval risk_score=if(match(eventName,
-    "DeleteBucket|PutBucketPolicy|PutBucketAcl"),                   risk_score+25, risk_score)
-| eval risk_score=if(event_type="API Call",                         risk_score+10, risk_score)
-
-| where risk_score > 0
+    "DeleteBucket|PutBucketPolicy|PutBucketAcl"),                    risk_score+25, risk_score)
 
 | stats
     count                   AS event_count,
@@ -43,15 +48,17 @@ index=aws_cloudtrail sourcetype="aws:cloudtrail"
     max(_time)              AS last_seen
     by userIdentity.type, risk_score
 
+| eval _time=last_seen
 | eval alert_title="CRITICAL: AWS Root Account Activity Detected"
 | table _time, alert_title, event_types, mfa_status, source_ips,
         api_actions, regions, event_count, risk_score, first_seen, last_seen
 | sort -risk_score
 
-/*
+```
 TUNING PARAMETERS:
-- risk_score threshold: Lower scores (>10) catch read-only root API calls; raise
-  to >40 if you want only console logins and destructive actions to alert
+- risk_score threshold: Every root event scores at least 10. Add | where risk_score >= 35 to alert
+  only on console logins and sensitive changes
+- Failed root console logins are included on purpose
 - mfa_used filter: Remove the MFA scoring if MFA is not yet enforced to reduce noise
 - Whitelist examples:
   | where NOT match(eventName, "^GetAccount|^ListAccount|DescribeBillingView")
@@ -85,13 +92,15 @@ PREVENTION MEASURES:
 - Enforce hardware MFA token on root account (cannot be delegated)
 - Lock root credentials in a physical or enterprise vault (CyberArk, 1Password)
 - Enable AWS Config rule: root-account-mfa-enabled
-- Set AWS Organizations SCP alert on root usage across all member accounts
+- Use an AWS Organizations SCP to deny root actions in member accounts (SCPs do not apply to the
+  management account)
 
 RELATED TECHNIQUES:
 - T1078 - Valid Accounts (parent technique)
 - T1548 - Abuse Elevation Control Mechanism
-- T1098.001 - Account Manipulation: Additional Cloud Credentials
+- T1098.001 - Account Manipulation: Additional Cloud Credentials (root access key creation)
 
 CHANGELOG:
+v1.1 (2026-12-29): Corrected SPL syntax, field paths and scoring
 v1.0 (2026-02-17): Initial release
-*/
+```

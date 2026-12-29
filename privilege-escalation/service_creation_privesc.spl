@@ -1,23 +1,21 @@
-/*
-Detection Rule: Suspicious Service Installation
+```
+Detection Rule: Suspicious LocalSystem Service Creation
 Author: Bryan Jorge
 MITRE ATT&CK: T1543.003 - Create or Modify System Process: Windows Service
 Severity: Medium
-Description: Detects creation of Windows services with suspicious characteristics indicating persistence or privilege escalation
-*/
+Description: Detects creation of Windows services with suspicious characteristics that run as LocalSystem, indicating escalation from administrator to SYSTEM
+```
 
-index=windows sourcetype="WinEventLog:System" EventCode=7045
+index=windows source="WinEventLog:System" EventCode=7045 Service_Account="LocalSystem"
 | eval suspicious_indicators=0
 | eval suspicious_indicators=if(match(Service_File_Name, "(?i)(powershell|cmd\.exe|wscript|cscript|mshta|regsvr32|rundll32|certutil)"), suspicious_indicators+2, suspicious_indicators)
-| eval suspicious_indicators=if(match(Service_File_Name, "(?i)(appdata|temp|public|programdata|users\\\\public|\\$recycle)"), suspicious_indicators+2, suspicious_indicators)
+| eval suspicious_indicators=if(match(Service_File_Name, "(?i)(appdata|temp|public|programdata|\\$recycle)"), suspicious_indicators+2, suspicious_indicators)
 | eval suspicious_indicators=if(match(Service_File_Name, "(?i)(-enc|-encodedcommand|-w hidden|invoke-expression|downloadstring)"), suspicious_indicators+3, suspicious_indicators)
-| eval suspicious_indicators=if(match(Service_File_Name, "(?i)(http|https|ftp|\\\\\\\\)"), suspicious_indicators+2, suspicious_indicators)
+| eval suspicious_indicators=if(match(Service_File_Name, "(?i)(https?:|ftp:|\\\\\\\\)"), suspicious_indicators+2, suspicious_indicators)
 | eval suspicious_indicators=if(match(Service_Name, "(?i)(update|windows|microsoft|system|adobe|java|service)") AND NOT match(Service_File_Name, "(?i)(windows|program files)"), suspicious_indicators+1, suspicious_indicators)
 | eval suspicious_indicators=if(Service_Start_Type="auto start", suspicious_indicators+1, suspicious_indicators)
 | where suspicious_indicators >= 3
-| lookup local=true service_whitelist Service_Name OUTPUT whitelist_reason
-| where isnull(whitelist_reason)
-| stats earliest(_time) as first_seen latest(_time) as last_seen values(Service_Name) as service_names values(Service_File_Name) as service_paths values(Service_Start_Type) as start_types values(Account_Name) as service_accounts by Computer suspicious_indicators
+| stats earliest(_time) as first_seen latest(_time) as last_seen values(Service_Name) as service_names values(Service_File_Name) as service_paths values(Service_Start_Type) as start_types values(Service_Account) as service_accounts by Computer suspicious_indicators
 | eval severity=case(
     suspicious_indicators >= 6, "High",
     suspicious_indicators >= 4, "Medium",
@@ -27,10 +25,16 @@ index=windows sourcetype="WinEventLog:System" EventCode=7045
 | table first_seen last_seen Computer service_names service_accounts service_paths start_types suspicious_indicators severity mitre_attack
 | sort - suspicious_indicators
 
-/*
+```
 TUNING PARAMETERS:
+- Service_Account="LocalSystem": This filter is the only difference from persistence/new_service_installation.spl.
+  An administrator who installs a LocalSystem service gains SYSTEM. Every match here also matches that rule, so
+  enable one of the two, or suppress duplicates, if double alerts are a problem.
 - suspicious_indicators >= 3: Adjust threshold (2-4 recommended)
-- Whitelist known services via lookup table
+- Whitelist known services: create a lookup named service_whitelist (columns Service_Name, whitelist_reason) and add these
+  two lines after the where command. They are not in the query because a missing lookup makes the search fail.
+  | lookup local=true service_whitelist Service_Name OUTPUT whitelist_reason
+  | where isnull(whitelist_reason)
 - Consider time-based correlation with other suspicious activity
 - Adjust service name patterns based on environment
 
@@ -63,8 +67,8 @@ RECOMMENDED RESPONSE:
 9. Check for additional persistence mechanisms
 
 INVESTIGATION QUERIES:
-- Service execution: index=windows EventCode=4688 Process_Name=<service_path>
-- Service starts: index=windows EventCode=7036 Service_Name=<service_name>
+- Service execution: index=windows EventCode=4688 New_Process_Name=<service_path>
+- Service state changes: index=windows source="WinEventLog:System" EventCode=7036 "<service display name>"
 - File creation: index=sysmon EventCode=11 TargetFilename=<service_path>
 - Who created service: index=windows EventCode=4697 Service_Name=<service_name>
 - Process tree: index=sysmon EventCode=1 ParentImage=<service_path>
@@ -137,5 +141,5 @@ RELATED TECHNIQUES:
 - Scheduled Tasks (T1053.005)
 - Registry Run Keys (T1547.001)
 - WMI Event Subscription (T1546.003)
-- DLL Side-Loading (T1574.002)
-*/
+- Hijack Execution Flow: DLL (T1574.001, which replaced T1574.002 DLL Side-Loading)
+```

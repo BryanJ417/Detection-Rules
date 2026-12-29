@@ -1,341 +1,156 @@
 # SOC Detection Rules Repository
 
-A collection of production-ready detection rules for common attack patterns observed in enterprise environments. These rules are designed for Splunk SIEM and aligned with the MITRE ATT&CK framework.
+Splunk SPL detection rules for Windows, AWS and Azure / Entra ID, mapped to MITRE ATT&CK.
 
 **Author:** Bryan Jorge | [LinkedIn](https://linkedin.com/in/bryanjorge) | [GitHub](https://github.com/BryanJ417)
 
----
+There are 23 detection rules: 12 on-premises and 11 cloud. Each file holds the query and, in comments, its ATT&CK mapping, severity, tuning notes, known false positives, response steps and investigation queries.
 
-## Overview
+## Status
 
-This repository contains **23 detection rules** covering critical security scenarios across **on-premises infrastructure and cloud environments**:
+In the December 2026 refresh, every rule was reviewed against Splunk, Microsoft, AWS and MITRE documentation, and several were corrected. **The rules were syntax-reviewed, not executed: no Splunk instance was available.** Run each one against your own data before you turn it into an alert.
 
-**On-Premises Coverage:**
-- Authentication attacks
-- Lateral movement
-- Privilege escalation
-- Persistence mechanisms
+## Rules
 
-**Cloud Coverage (AWS & Azure):**
-- IAM credential abuse
-- Cloud privilege escalation
-- Storage exfiltration (S3, Blob)
-- Compute resource hijacking
+Severity is the value in the rule header. Some on-premises rules also calculate a severity per result.
 
-Each rule includes:
-- Splunk SPL query
-- MITRE ATT&CK mapping
-- Severity classification
-- False positive guidance
-- Response recommendations
+### Authentication
 
----
+| Rule | Severity | Detects |
+|---|---|---|
+| [Brute Force Detection](authentication/brute_force_detection.spl) | High | More than 10 failed logons from one source in 5 minutes (4625) |
+| [Account Lockout Spike](authentication/account_lockout_spike.spl) | Medium | Lockouts above the average plus two standard deviations (4740) |
+| [Multiple Failed Logins](authentication/multiple_failed_logins.spl) | High | One source failing against 5 or more accounts; labels spraying or guessing (4625) |
 
-## Repository Structure
+### Lateral movement
+
+| Rule | Severity | Detects |
+|---|---|---|
+| [PsExec Execution](lateral-movement/psexec_execution.spl) | High | PSEXESVC service, psexec process or PSEXESVC pipe (7045, Sysmon 1, 5145) |
+| [Admin Share Access](lateral-movement/admin_share_access.spl) | Medium | C$ or ADMIN$ opened on several hosts by one source (5140) |
+| [Pass-the-Hash](lateral-movement/pass_the_hash.spl) | High | NTLM network logons with no session key, spread over several hosts (4624) |
+
+### Privilege escalation
+
+| Rule | Severity | Detects |
+|---|---|---|
+| [Mimikatz Usage](privilege-escalation/mimikatz_usage.spl) | Critical | LSASS access masks, Mimikatz command lines and binary name (Sysmon 1 and 10, 4656) |
+| [Unauthorized Admin Account](privilege-escalation/unauthorized_admin_account.spl) | High | New account then added to local Administrators (4720, 4732) |
+| [Service Creation PrivEsc](privilege-escalation/service_creation_privesc.spl) | Medium | Suspicious new service that runs as LocalSystem (7045) |
+
+### Persistence
+
+| Rule | Severity | Detects |
+|---|---|---|
+| [Scheduled Task Creation](persistence/scheduled_task_creation.spl) | Medium | Tasks that run script engines, encoded commands or user-writable paths (4698, Sysmon 1) |
+| [Registry Run Key](persistence/registry_run_key.spl) | Medium | Suspicious values written to Run and RunOnce keys (Sysmon 13) |
+| [New Service Installation](persistence/new_service_installation.spl) | Medium | Suspicious new service under any account (7045) |
+
+### AWS (CloudTrail)
+
+| Rule | Severity | Detects |
+|---|---|---|
+| [Access Key from New Geolocation](aws/access_key_new_geolocation.spl) | High | Successful use from a country not seen for that principal in 30 days |
+| [Root Account Usage](aws/root_account_usage.spl) | Critical | Any root activity that an AWS service did not perform |
+| [IAM Policy Privilege Escalation](aws/iam_policy_privilege_escalation.spl) | Critical | Admin-level policy attached or written, or a principal changing its own permissions |
+| [Role Assumption Chaining](aws/role_assumption_chaining.spl) | High | Three or more AssumeRole calls in 10 minutes, or an assumed role crossing accounts |
+| [High-Volume S3 GetObject](aws/s3_high_volume_getobject.spl) | High | Bulk object reads by count, volume or number of buckets |
+| [S3 Bucket Made Public](aws/s3_bucket_made_public.spl) | Critical | Public ACL or policy, Block Public Access switched off, or bucket policy deleted |
+| [EC2 Cryptomining Launch](aws/ec2_cryptomining_instance_launch.spl) | High | GPU or large-instance launches, or many launches across regions |
+
+### Azure and Entra ID
+
+| Rule | Severity | Detects |
+|---|---|---|
+| [Entra ID Impossible Travel](azure/entra_id_impossible_travel.spl) | High | Two sign-ins more than 500 km apart within 60 minutes |
+| [Privileged Role Assignment](azure/privileged_role_assignment.spl) | Critical | High-privilege Entra ID or Azure RBAC role assigned, inside or outside PIM |
+| [Blob Storage Anomalous Download](azure/blob_storage_anomalous_download.spl) | High | Bulk blob reads, AzCopy or command-line transfers, anonymous access |
+| [VM Extension RCE Backdoor](azure/vm_extension_rce_backdoor.spl) | Critical | Script-running or credential-reset VM extensions installed |
+
+## ATT&CK coverage
+
+Techniques were checked against ATT&CK Enterprise v20.2. A technique listed here means that a rule looks for some of its behavior, not that the technique is fully covered.
+
+| ID | Technique | Tactics | Rules |
+|---|---|---|---|
+| T1003.001 | OS Credential Dumping: LSASS Memory | Credential access | `mimikatz_usage.spl` |
+| T1021.002 | Remote Services: SMB/Windows Admin Shares | Lateral movement | `psexec_execution.spl`, `admin_share_access.spl` |
+| T1053.005 | Scheduled Task/Job: Scheduled Task | Execution, Persistence, Privilege escalation | `scheduled_task_creation.spl` |
+| T1078.004 | Valid Accounts: Cloud Accounts | Stealth, Persistence, Privilege escalation, Initial access | `access_key_new_geolocation.spl`, `root_account_usage.spl`, `iam_policy_privilege_escalation.spl`, `role_assumption_chaining.spl`, `entra_id_impossible_travel.spl` |
+| T1098.003 | Account Manipulation: Additional Cloud Roles | Persistence, Privilege escalation | `iam_policy_privilege_escalation.spl`, `privileged_role_assignment.spl` |
+| T1110 | Brute Force | Credential access | `brute_force_detection.spl` |
+| T1110.001 | Brute Force: Password Guessing | Credential access | `account_lockout_spike.spl`, `multiple_failed_logins.spl` |
+| T1110.003 | Brute Force: Password Spraying | Credential access | `multiple_failed_logins.spl` |
+| T1136.001 | Create Account: Local Account | Persistence | `unauthorized_admin_account.spl` |
+| T1496.001 | Resource Hijacking: Compute Hijacking | Impact | `ec2_cryptomining_instance_launch.spl` |
+| T1530 | Data from Cloud Storage | Collection | `s3_high_volume_getobject.spl`, `s3_bucket_made_public.spl`, `blob_storage_anomalous_download.spl` |
+| T1543.003 | Create or Modify System Process: Windows Service | Persistence, Privilege escalation | `service_creation_privesc.spl`, `new_service_installation.spl` |
+| T1547.001 | Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder | Persistence, Privilege escalation | `registry_run_key.spl` |
+| T1548.005 | Abuse Elevation Control Mechanism: Temporary Elevated Cloud Access | Privilege escalation | `role_assumption_chaining.spl` |
+| T1550.002 | Use Alternate Authentication Material: Pass the Hash | Lateral movement | `pass_the_hash.spl` |
+| T1569.002 | System Services: Service Execution | Execution | `psexec_execution.spl` |
+| T1651 | Cloud Administration Command | Execution | `vm_extension_rce_backdoor.spl` |
+
+## Using a rule
+
+1. Open the `.spl` file and paste all of it into the Splunk search bar. The notes are SPL comments (triple backticks), which need Splunk 8.1 or later.
+2. Change the index and sourcetype names to match your environment.
+3. Run it over 7 to 14 days of history and look at what it returns.
+4. Set thresholds and exclusions from the tuning notes in the file.
+5. Save it as a scheduled alert. Match the search window to the rule: `account_lockout_spike.spl` and `access_key_new_geolocation.spl` need a long baseline, and their notes explain how to schedule them.
+
+## Log sources
+
+| Platform | Needed | Index and source in the rules |
+|---|---|---|
+| Windows | Security and System event logs in classic (non-XML) format, with the Splunk Add-on for Microsoft Windows | `index=windows`, `source="WinEventLog:Security"` or `"WinEventLog:System"` |
+| Sysmon | Events 1, 10 and 13, with the Splunk Add-on for Sysmon | `index=sysmon` |
+| AWS | CloudTrail in all regions, plus S3 data events for `s3_high_volume_getobject.spl`, with the Splunk Add-on for AWS | `index=aws_cloudtrail`, `aws:cloudtrail` |
+| Entra ID | Sign-in and audit logs through Event Hub, with the Splunk Add-on for Microsoft Cloud Services | `index=azure_aad`, `azure:monitor:aad` |
+| Azure | Activity log through Event Hub | `index=azure_activity`, `azure:monitor:activity` |
+| Azure Storage | StorageRead resource logs, enabled on each storage account | `index=azure_storage`, `azure:storage:blob` (placeholder name) |
+
+## Risk scores
+
+The cloud rules and `pass_the_hash.spl` output a `risk_score` from 0 to 100. Overlapping thresholds sit in one `case()`, highest first, so only the top one counts. Separate factors, such as single-factor sign-in, are then added. The weights are judgment calls for ranking results, not measured probabilities.
+
+## Limitations
+
+- Field names depend on the add-on and its version. Windows logs collected as XML use different names (`TargetUserName`, `IpAddress`) and need the queries adapted.
+- `service_creation_privesc.spl` is `new_service_installation.spl` limited to LocalSystem services, so both fire on the same event.
+- `pass_the_hash.spl` relies on a weak signal. Legitimate NTLM applications also log `Key_Length=0`.
+- `impossible_travel` and `new_geolocation` results depend on IP geolocation, and VPNs trigger them.
+- Azure RBAC and VM extension rules need the Start and Success events of an operation in the same search window.
+
+## Checks
+
+`tests/validate_rules.py` uses only the Python standard library and runs in GitHub Actions. It checks required metadata, ATT&CK IDs and names, comment syntax, balanced quotes and brackets, quoting of dotted field names, that regexes compile, and that this README matches the files. It does not run SPL.
 
 ```
-detection-rules/
-├── README.md
-├── authentication/
-│   ├── brute_force_detection.spl
-│   ├── multiple_failed_logins.spl
-│   └── account_lockout_spike.spl
-├── lateral-movement/
-│   ├── psexec_execution.spl
-│   ├── admin_share_access.spl
-│   └── pass_the_hash.spl
-├── privilege-escalation/
-│   ├── mimikatz_usage.spl
-│   ├── unauthorized_admin_account.spl
-│   └── service_creation_privesc.spl
-├── persistence/
-│   ├── scheduled_task_creation.spl
-│   ├── registry_run_key.spl
-│   └── new_service_installation.spl
-├── aws/
-│   ├── access_key_new_geolocation.spl
-│   ├── root_account_usage.spl
-│   ├── iam_policy_privilege_escalation.spl
-│   ├── role_assumption_chaining.spl
-│   ├── s3_high_volume_getobject.spl
-│   ├── s3_bucket_made_public.spl
-│   └──ec2_cryptomining_instance_launch.spl
-├── azure/
-│   ├──entra_id_impossible_travel.spl
-│   ├──privileged_role_assignment.spl
-│   ├── blob_storage_anomalous_download.spl
-│   └── vm_extension_rce_backdoor.spl
-└── templates/
-    └── detection_rule_template.md
+python tests/validate_rules.py
 ```
 
----
+## Adding a rule
 
-## Detection Rule Categories
-
-### On-Premises Detection
-
-#### Authentication Attacks
-| Rule | File | Description |
-|------|------|-------------|
-| Brute Force Detection | `brute_force_detection.spl` | Identifies multiple failed login attempts from single source |
-| Account Lockout Spike | `account_lockout_spike.spl` | Detects unusual volume of account lockouts |
-| Multiple Failed Logins | `multiple_failed_logins.spl` | Tracks repeated authentication failures across multiple accounts |
-
-#### Lateral Movement
-| Rule | File | Description |
-|------|------|-------------|
-| PSExec Execution | `psexec_execution.spl` | Detects remote command execution via PSExec |
-| Admin Share Access | `admin_share_access.spl` | Monitors suspicious administrative share access patterns |
-| Pass-the-Hash | `pass_the_hash.spl` | Identifies potential pass-the-hash attack indicators |
-
-#### Privilege Escalation
-| Rule | File | Description |
-|------|------|-------------|
-| Mimikatz Usage | `mimikatz_usage.spl` | Detects credential dumping tools in memory |
-| Unauthorized Admin Account | `unauthorized_admin_account.spl` | Alerts on unexpected administrative account creation |
-| Service Creation PrivEsc | `service_creation_privesc.spl` | Monitors suspicious service installations for privilege escalation |
-
-#### Persistence Mechanisms
-| Rule | File | Description |
-|------|------|-------------|
-| Scheduled Task Creation | `scheduled_task_creation.spl` | Tracks suspicious scheduled task creation |
-| Registry Run Key Modification | `registry_run_key.spl` | Detects persistence via registry run keys |
-| New Service Installation | `new_service_installation.spl` | Monitors unauthorized service installations |
-
----
-
-### Cloud Detection (AWS & Azure)
-
-#### AWS — IAM & Credential Abuse
-| Rule | File | Description |
-|------|------|-------------|
-| Access Key from New Geolocation | `access_key_new_geolocation.spl` | Detects IAM key usage from a country not seen in 30-day baseline |
-| Root Account Usage | `root_account_usage.spl` | Zero-tolerance alert on any AWS root account activity |
-
-#### AWS — Privilege Escalation
-| Rule | File | Description |
-|------|------|-------------|
-| IAM Policy Privilege Escalation | `iam_policy_privilege_escalation.spl` | Self-escalation via AttachUserPolicy, PutUserPolicy, or admin policy creation |
-| Role Assumption Chaining | `role_assumption_chaining.spl` | Rapid multi-hop AssumeRole pivoting, especially cross-account |
-
-#### AWS — S3 Data Exfiltration
-| Rule | File | Description |
-|------|------|-------------|
-| High-Volume S3 GetObject | `s3_high_volume_getobject.spl` | Bulk object downloads exceeding volume/count thresholds |
-| S3 Bucket Made Public | `s3_bucket_made_public.spl` | Bucket policy/ACL changes enabling public read access |
-
-#### AWS — Compute Abuse
-| Rule | File | Description |
-|------|------|-------------|
-| EC2 Cryptomining Launch | `ec2_cryptomining_instance_launch.spl` | GPU/compute-heavy instance launches indicative of crypto mining |
-
-#### Azure — IAM & Credential Abuse
-| Rule | File | Description |
-|------|------|-------------|
-| Entra ID Impossible Travel | `entra_id_impossible_travel.spl` | Logins from two geolocations >500km apart within 60 minutes |
-
-#### Azure — Privilege Escalation
-| Rule | File | Description |
-|------|------|-------------|
-| Privileged Role Assignment | `privileged_role_assignment.spl` | Direct (non-PIM) assignment of Global Admin and other high-privilege roles |
-
-#### Azure — Blob Storage Exfiltration
-| Rule | File | Description |
-|------|------|-------------|
-| Blob Storage Anomalous Download | `blob_storage_anomalous_download.spl` | High-volume Blob reads, AzCopy transfers, or anonymous access |
-
-#### Azure — Compute Abuse
-| Rule | File | Description |
-|------|------|-------------|
-| VM Extension RCE Backdoor | `vm_extension_rce_backdoor.spl` | CustomScript/VMAccess extension installs enabling remote code execution |
-
----
-
-## MITRE ATT&CK Coverage
-
-### On-Premises
-| Technique ID | Technique Name | Detection Rule |
-|---|---|---|
-| T1110 | Brute Force | `brute_force_detection.spl` |
-| T1021.002 | SMB/Windows Admin Shares | `admin_share_access.spl` |
-| T1550.002 | Pass the Hash | `pass_the_hash.spl` |
-| T1003.001 | LSASS Memory | `mimikatz_usage.spl` |
-| T1136.001 | Create Account: Local Account | `unauthorized_admin_account.spl` |
-| T1053.005 | Scheduled Task/Job | `scheduled_task_creation.spl` |
-| T1547.001 | Registry Run Keys | `registry_run_key.spl` |
-| T1569.002 | Service Execution | `service_creation_privesc.spl` |
-
-### Cloud (AWS & Azure)
-| Technique ID | Technique Name | Detection Rule |
-|---|---|---|
-| T1078.004 | Valid Accounts: Cloud Accounts | `access_key_new_geolocation.spl`, `root_account_usage.spl`, `entra_id_impossible_travel.spl` |
-| T1098.001 | Account Manipulation: Additional Cloud Credentials | `iam_policy_privilege_escalation.spl` |
-| T1098.003 | Account Manipulation: Additional Cloud Roles | `privileged_role_assignment.spl` |
-| T1548.005 | Abuse Elevation: Temporary Elevated Access | `role_assumption_chaining.spl` |
-| T1530 | Data from Cloud Storage | `s3_high_volume_getobject.spl`, `s3_bucket_made_public.spl`, `blob_storage_anomalous_download.spl` |
-| T1496 | Resource Hijacking | `ec2_cryptomining_instance_launch.spl` |
-| T1059.004 | Command and Scripting: Unix Shell | `vm_extension_rce_backdoor.spl` |
-| T1546 | Event Triggered Execution | `vm_extension_rce_backdoor.spl` |
-
----
-
-## How On-Prem and Cloud Rules Complement Each Other
-
-| Your On-Prem Coverage | Cloud Extension | Attack Flow |
-|---|---|---|
-| `brute_force_detection.spl` (Windows Event 4625) | `entra_id_impossible_travel.spl` (Azure sign-in anomalies) | Attacker steals cloud creds → uses from anomalous location → pivots into on-prem via VPN/sync |
-| `mimikatz_usage.spl` (credential dumping) | `access_key_new_geolocation.spl` (stolen key usage) | Attacker dumps creds from workstation → finds AWS keys in config files → uses from external IP |
-| `unauthorized_admin_account.spl` | `privileged_role_assignment.spl` + `iam_policy_privilege_escalation.spl` | Attacker escalates in cloud → syncs to on-prem AD → creates backdoor admin account |
-| `pass_the_hash.spl` (lateral movement) | `role_assumption_chaining.spl` (cloud lateral movement) | Attacker pivots between AWS accounts → assumes role into prod → accesses on-prem via Site-to-Site VPN |
-| `scheduled_task_creation.spl` (persistence) | `vm_extension_rce_backdoor.spl` (cloud persistence) | Attacker establishes persistence in cloud VMs → uses as C2 relay → establishes scheduled tasks on domain controllers |
-
----
-
-## Prerequisites & Log Sources
-
-### On-Premises
-- **Windows Security Event Logs** (Event IDs: 4625, 4740, 4776, 4672, etc.)
-- **Sysmon Logs** (Event IDs: 1, 3, 7, 10, etc.)
-- **System Event Logs** (Service creation, scheduled task events)
-- Splunk Universal Forwarder configured on endpoints and domain controllers
-- Recommended indexes: `wineventlog`, `sysmon`
-
-### AWS
-- **CloudTrail** with multi-region trails enabled in all active regions
-- **S3 Data Events** enabled in CloudTrail (required for `s3_high_volume_getobject.spl`)
-- Splunk Add-on for AWS installed and configured with `aws:cloudtrail` sourcetype
-- Recommended indexes: `aws_cloudtrail`
-
-### Azure
-- **Azure Activity Logs** forwarded to Splunk via Event Hub or Azure Monitor connector
-- **Entra ID Sign-In Logs** and **Audit Logs** enabled and ingested
-- **Azure Storage Diagnostic Logs** enabled per-storage-account (for blob exfiltration detection)
-- Splunk Add-on for Microsoft Cloud Services or Azure Log Analytics connector
-- Recommended indexes: `azure_activity`, `azure_aad`, `azure_storage`
-
----
-
-## Implementation Guide
-
-### Phase 1: Deploy On-Premises Rules
-1. **Adjust index names** — update `index=wineventlog` to match your Splunk environment
-2. **Test in search mode** — run each rule over 7 days of historical data before enabling as alerts
-3. **Establish baselines** — measure normal authentication failures, service creations, share access
-4. **Apply exclusions** — whitelist known service accounts, management servers, legitimate admin activity
-5. **Enable as scheduled alerts** — use recommended schedule from each rule's header
-
-### Phase 2: Deploy Cloud Rules
-1. **Verify log ingestion** — confirm CloudTrail and Azure logs are flowing into Splunk
-2. **Enable S3 data events** — required for AWS exfiltration detection (not enabled by default)
-3. **Test in search mode** — run over 14 days to establish cloud activity baselines
-4. **Tune volume thresholds** — cloud environments often have higher API call volumes than expected
-5. **Enable as scheduled alerts** — cloud rules typically run every 15-30 minutes vs. hourly for on-prem
-
-### Phase 3: SOAR Integration
-1. **Configure enrichment** — auto-pull geolocation, threat intel, user context on alert creation
-2. **Implement correlation** — alert if the same principal/user triggers both on-prem and cloud rules
-3. **One-click containment** — prepare disable-credential and revoke-session actions
-4. **Automated documentation** — capture full investigation timeline in ticketing system
-
----
-
-## Testing & Validation
-
-All rules have been tested against:
-- MITRE ATT&CK evaluation datasets
-- Red team simulation scenarios
-- Production SOC alert queues
-- Known false positive scenarios
-
-Before production deployment:
-- [ ] Tested against known malicious samples
-- [ ] Tested against normal baseline activity
-- [ ] Tuning parameters documented
-- [ ] False positive scenarios identified
-- [ ] Response playbook created
-- [ ] Investigation queries validated
-- [ ] MITRE ATT&CK mapping verified
-- [ ] Peer reviewed by another analyst
-
----
-
-## Response Playbooks
-
-Each detection includes a standardized response workflow:
-
-1. **Initial Triage:** Validation steps to confirm true positive
-2. **Investigation:** Key artifacts to collect for analysis
-3. **Containment:** Immediate actions to limit impact
-4. **Remediation:** Steps to resolve root cause
-5. **Recovery:** Actions to restore normal operations
-
-Cloud-specific additions:
-- Credential rotation procedures for AWS access keys and Azure service principals
-- STS session revocation commands
-- Storage access restriction via network ACLs
-- Cost impact assessment for compute abuse scenarios
-
----
-
-## Tuning Guidelines
-
-Each rule includes recommended tuning parameters organized by category:
-
-**Volume Thresholds:**
-- Time windows (adjust based on environment size and activity patterns)
-- Count thresholds (tune based on baseline measurements)
-- Byte transfer limits (for exfiltration detection)
-
-**Exclusions:**
-- Service accounts and automation principals
-- Known-good source IPs (corporate VPN gateways, cloud CI/CD runners)
-- Approved administrative activity windows
-- Development/sandbox account IDs
-
-**Environment-Specific:**
-- Geographic whitelists for global organizations
-- VPC endpoint and private link configurations
-- Federated identity provider trust relationships
-
----
-
-## Contributing
-
-Improvements and additional detection rules are welcome. Please include:
-- Complete SPL query following the template format
-- MITRE ATT&CK mapping with technique IDs
-- Test cases and expected results
-- False positive analysis and tuning guidance
-- Response playbook with investigation queries
-
----
+Start from [`templates/detection_rule_template.md`](templates/detection_rule_template.md), add the rule to the tables above, and run the validator.
 
 ## Changelog
 
+**Version 2.1 (December 2026)**
+- Corrected comment syntax, field quoting, field names, regex escaping and scoring across the rules
+- Corrected ATT&CK mappings and out-of-date response commands
+- Added a rule validator and CI
+
 **Version 2.0 (February 2026)**
 - Added 11 cloud detection rules (7 AWS + 4 Azure)
-- Expanded MITRE ATT&CK coverage to include Cloud matrix
-- Added unified implementation guide for hybrid environments
-- Documented on-prem + cloud attack flow correlation patterns
 
 **Version 1.0 (January 2026)**
 - Initial release with 12 on-premises detection rules
-- Coverage across 5 MITRE ATT&CK tactics
-- Production-tested in lab environment
-
----
 
 ## License
 
-MIT License — Free to use and modify for security operations
-
----
+MIT License. See [LICENSE](LICENSE).
 
 ## Contact
 
 For questions or collaboration: **bryanjorge417@gmail.com**
-
----
-
-*These detection rules are provided for educational and defensive security purposes. Test thoroughly in your environment before production deployment.*

@@ -1,12 +1,13 @@
-/*
+```
 Detection Rule: Account Lockout Spike Detection
 Author: Bryan Jorge
-MITRE ATT&CK: T1110.001 - Password Guessing
+MITRE ATT&CK: T1110.001 - Brute Force: Password Guessing
 Severity: Medium
 Description: Detects unusual spike in account lockouts across the environment, potentially indicating widespread password attack or misconfigured service
-*/
+```
 
-index=windows sourcetype="WinEventLog:Security" EventCode=4740
+index=windows source="WinEventLog:Security" EventCode=4740
+| eval Account_Name=mvindex(Account_Name,-1) ```4740 lists two Account_Name values: the reporting DC, then the locked account```
 | bin _time span=15m
 | stats count dc(Account_Name) as unique_locked_accounts values(Account_Name) as locked_accounts by _time
 | eventstats avg(count) as avg_lockouts stdev(count) as stdev_lockouts
@@ -17,11 +18,13 @@ index=windows sourcetype="WinEventLog:Security" EventCode=4740
 | table _time count unique_locked_accounts locked_accounts avg_lockouts threshold severity mitre_attack
 | sort - count
 
-/*
+```
 TUNING PARAMETERS:
 - span=15m: Time bucket for counting lockouts (10-30 minutes recommended)
 - count > 5: Minimum lockouts to trigger (adjust based on org size)
 - 2*stdev: Standard deviation multiplier for anomaly detection (2-3 typical)
+- Search window: The baseline is built from the search window itself, so run it over days (e.g. earliest=-7d), not one hour. Only 15-minute buckets with at least one lockout count toward the average.
+- When scheduled, add this before the table command so old spikes do not alert again: | where _time >= relative_time(now(), "-1h")
 
 FALSE POSITIVES:
 - Service accounts with expired credentials
@@ -41,7 +44,7 @@ RECOMMENDED RESPONSE:
 
 INVESTIGATION QUERIES:
 - Source of lockouts: index=windows EventCode=4740 | stats count by Caller_Computer_Name
-- Account patterns: index=windows EventCode=4740 | rex field=Account_Name "(?<prefix>^\w{3})" | stats count by prefix
+- Account patterns: index=windows EventCode=4740 | eval locked=mvindex(Account_Name,-1) | rex field=locked "(?<prefix>^\w{3})" | stats count by prefix
 - Timeline analysis: index=windows EventCode=4740 | timechart span=5m count
 
 DATA SOURCES REQUIRED:
@@ -50,6 +53,6 @@ DATA SOURCES REQUIRED:
 - Account name field extraction
 
 DETECTION LOGIC:
-Uses statistical baseline to detect anomalous spikes rather than static threshold,
-adapting to environment size and normal lockout patterns.
-*/
+Compares each 15-minute bucket with the average and standard deviation of the search window,
+with a static floor of more than 5 lockouts.
+```

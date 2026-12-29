@@ -1,10 +1,10 @@
-/*
+```
 Detection Rule: Registry Run Key Persistence
 Author: Bryan Jorge
-MITRE ATT&CK: T1547.001 - Boot or Logon Autostart Execution: Registry Run Keys
+MITRE ATT&CK: T1547.001 - Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder
 Severity: Medium
 Description: Detects suspicious modifications to registry Run keys used for persistence
-*/
+```
 
 index=sysmon EventCode=13
 (TargetObject="*\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\\*"
@@ -14,11 +14,12 @@ OR TargetObject="*\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Expl
 | rex field=TargetObject "\\\\Run(?:Once)?\\\\(?<registry_key_name>.+)$"
 | eval suspicious=0
 | eval suspicious=if(match(Details, "(?i)(powershell|cmd\.exe|wscript|cscript|mshta|regsvr32|rundll32)"), suspicious+2, suspicious)
-| eval suspicious=if(match(Details, "(?i)(appdata|temp|public|programdata|users\\\\public)"), suspicious+2, suspicious)
+| eval suspicious=if(match(Details, "(?i)(appdata|temp|public|programdata)"), suspicious+2, suspicious)
 | eval suspicious=if(match(Details, "(?i)(-enc|-encodedcommand|-w hidden|-windowstyle hidden|-nop|-noprofile)"), suspicious+3, suspicious)
-| eval suspicious=if(match(Details, "(?i)(http|https|ftp|\\\\\\\\)"), suspicious+2, suspicious)
+| eval suspicious=if(match(Details, "(?i)(https?:|ftp:|\\\\\\\\)"), suspicious+2, suspicious)
 | eval suspicious=if(match(registry_key_name, "(?i)(update|windows|microsoft|adobe|java|system)") AND NOT match(Image, "(?i)(windows|program files)"), suspicious+1, suspicious)
 | where suspicious >= 3
+| fillnull value="unknown" User ```older Sysmon versions do not log User in event 13; stats drops rows with a null group-by field```
 | stats earliest(_time) as first_seen latest(_time) as last_seen values(registry_key_name) as key_names values(Details) as commands values(Image) as processes by Computer User suspicious
 | eval severity=case(
     suspicious >= 6, "High",
@@ -29,7 +30,7 @@ OR TargetObject="*\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Expl
 | table first_seen last_seen Computer User key_names processes commands suspicious severity mitre_attack
 | sort - suspicious
 
-/*
+```
 TUNING PARAMETERS:
 - suspicious >= 3: Threshold for alerting (adjust 2-4 based on environment)
 - Whitelist legitimate software: | where NOT (processes="C:\\Program Files\\LegitApp\\updater.exe")
@@ -76,7 +77,6 @@ REGISTRY LOCATIONS MONITORED:
 
 DATA SOURCES REQUIRED:
 - Sysmon EventCode 13 (Registry Value Set)
-- Registry auditing enabled
 - Sysmon configuration monitoring Run key paths
 
 COMMON ATTACKER PATTERNS:
@@ -89,7 +89,7 @@ COMMON ATTACKER PATTERNS:
 
 DETECTION ENHANCEMENTS:
 Consider also monitoring:
-- Registry key deletions (EventCode 12)
+- Registry key and value creation or deletion (EventCode 12)
 - Services creation for persistence
 - Startup folder modifications (EventCode 11)
 - Scheduled tasks (EventCode 4698)
@@ -106,7 +106,6 @@ Attackers typically:
    - Less monitored than services
 
 PREVENTION MEASURES:
-- Enable registry auditing
 - Implement application whitelisting
 - Monitor registry with Sysmon
 - User awareness training
@@ -119,4 +118,4 @@ RELATED TECHNIQUES:
 - Security Support Provider (T1547.005)
 - Services (T1543.003)
 - Scheduled Tasks (T1053.005)
-*/
+```
